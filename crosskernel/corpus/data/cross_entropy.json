@@ -1,0 +1,177 @@
+{
+ "kernel_type": "cross_entropy",
+ "math": "Fused cross-entropy = log_softmax(logits) followed by negative-log-likelihood (NLL), matching torch.nn.functional.cross_entropy / ATen.\n\nINPUTS: logits x of shape [N, V] (N rows/tokens, V = vocab/classes), targets y of shape [N] (int64 class indices). Output (default reduction=\"mean\"): scalar.\n\nREFERENCE SEMANTICS (per row n, hard target):\n  loss_n = -log( exp(x[n, y_n]) / sum_{j=0..V-1} exp(x[n, j]) )\n         = -x[n, y_n] + logsumexp_j(x[n, j])\n         = -x[n, y_n] + m_n + log( sum_j exp(x[n,j] - m_n) ),  where m_n = max_j x[n,j]   (numerically stable form)\nThe middle/last forms are the canonical \"log-sum-exp\" / \"online softmax\" formulations that a correct kernel must equal. logsumexp(x) = m + log(sum(exp(x - m))).\n\nREDUCTION:\n  - \"mean\" (DEFAULT in F.cross_entropy): sum over non-ignored rows divided by n_non_ignore (count of rows whose target != ignore_index), OR by sum of class weights of those targets when `weight` is given. NOTE: with weights, the denominator is sum(weight[y_n]) over valid rows, NOT the row count.\n  - \"sum\": sum of per-row losses (each multiplied by weight[y_n] if weights given).\n  - \"none\": returns the [N] vector of per-row losses (unreduced).\n\nOPTIONAL PARAMS (ATen + Liger superset):\n  - ignore_index (default -100): rows with y_n == ignore_index contribute 0 loss and 0 gradient and are excluded from the mean denominator.\n  - weight (per-class, optional): loss_n *= weight[y_n]; changes mean denominator as above.\n  - label_smoothing alpha in [0,1] (default 0.0): target distribution q'_i = (1-alpha)*1{i=y} + alpha/V. Loss = (1-alpha)*H(onehot, p) + alpha*H(uniform, p) = (1-alpha)*(-log p_y) - (alpha/V)*sum_i log p_i. Smoothed-CE equivalently = (1-alpha)*nll + alpha*(logsumexp - mean_i x_i) per row.\n  - lse_square_scale (z-loss, default 0.0): adds lse_square_scale * (logsumexp)^2 to the loss (regularizes logits magnitude; from PaLM / T5). \n  - softcap (optional): logits are first transformed x <- softcap * tanh(x / softcap); gradient carries factor (1 - tanh^2(x/softcap)).\n\nGRADIENT (dL/dx, the backward a fused kernel typically computes inline):\n  dL/dx[n, i] = (1/n_non_ignore) * ( softmax(x)[n,i] - q'_i )   for mean reduction with grad_output=1.\n  Hard target (no smoothing): softmax(x)[n,i] - 1{i = y_n}. With label smoothing: softmax(x)[n,i] - (1-alpha)*1{i=y_n} - alpha/V.\n\nThe argument is reshaped: F.cross_entropy(logits.view(-1, V), targets.view(-1)) so that any leading dims (batch, seq) are flattened to N rows. This is exactly the corpus reference (autokernel reference.py: F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))).",
+ "reference_impls": [
+  {
+   "platform": "nvidia",
+   "source": "Liger-Kernel (LinkedIn) -- Triton cross_entropy + FusedLinearCrossEntropy",
+   "notes": "Canonical fused CE. cross_entropy_kernel: one Triton program per row; BLOCK_SIZE = min(MAX_FUSED_SIZE, next_power_of_2(V)) with MAX_FUSED_SIZE=32768 (CUDA/HIP), 4096 (XPU/Intel), 2048 (NPU); num_warps=32 (CUDA), 16 (HIP/AMD). Online-softmax forward (Milakov Algorithm 3): running max m and denom d, lse = m + log(d). All blocks cast to tl.float32 for the softmax/loss regardless of input dtype. Gradient computed in the forward kernel and stored IN-PLACE into the logits tensor (X_ptr reused for dX), guarded by tl.debug_barrier(); halves memory. Supports ignore_index (early-return zeroing grad), label_smoothing, reduction in {mean,sum,none}, lse_square_scale (z-loss), softcap (tanh), per-class weight, return_z_loss, return_token_accuracy. FLCE chunks the [BT,V] logits: chunk_size = min(MAX_FUSED_SIZE, ceil(BT*V/(2*H))), never materializing full logits.",
+   "url": "https://github.com/linkedin/Liger-Kernel/blob/main/src/liger_kernel/ops/cross_entropy.py"
+  },
+  {
+   "platform": "portable",
+   "source": "Triton official tutorial 02-fused-softmax (triton-lang)",
+   "notes": "The canonical building block for fused CE: numerically-stable softmax with row max subtraction. BLOCK_SIZE = next_power_of_2(n_cols); num_warps=8, num_stages=4 (2 if SRAM-limited). Persistent one-row-per-program design striding by tl.num_programs(0). Reads/writes only MN vs naive 8MN+4M -> theoretical ~4x. Same structure used by CE: load row in fp32, max, exp, sum, log. Liger's CE is the loss-fused extension of this.",
+   "url": "https://github.com/triton-lang/triton/blob/main/python/tutorials/02-fused-softmax.py"
+  },
+  {
+   "platform": "nvidia",
+   "source": "Apple Cut Cross-Entropy (CCE), ml-cross-entropy (ICLR 2025 oral)",
+   "notes": "State-of-the-art memory CE for huge vocab. Computes only the correct-token logit and evaluates log-sum-exp over all logits ON THE FLY in a fused CuTe/Triton matmul+reduction kernel ('flash' style, logits stay in SRAM). Never materializes [N,V]. Backward exploits softmax sparsity: skips gradient contributions below numerical precision threshold (gradient filtering) for throughput. Auto-upcasts unstable ops to fp32 in bf16/fp16. Reduces Gemma-2-2B (V=256k) CE memory 24 GB -> 1 MB.",
+   "url": "https://github.com/apple/ml-cross-entropy"
+  },
+  {
+   "platform": "nvidia",
+   "source": "PyTorch / ATen native (reference oracle)",
+   "notes": "F.cross_entropy = LogSoftmax + NLLLoss. The autokernel ground-truth reference is F.cross_entropy(logits.view(-1,V), targets.view(-1)) (mean reduction). ATen CUDA path uses cunn_SoftMaxForward + nll_loss kernels; CPU path is vectorized log_softmax + nll. Loss accumulation in fp32 even for half/bf16 inputs.",
+   "url": "https://docs.pytorch.org/docs/2.12/generated/torch.nn.CrossEntropyLoss.html"
+  },
+  {
+   "platform": "amd",
+   "source": "Liger-Kernel on ROCm / AOTriton (MI300X)",
+   "notes": "Same Triton source runs on ROCm via the HIP backend ('CUDA moat' crossed). Key portability change: AMD warp(wavefront)=64 vs NVIDIA 32, so num_warps reduced 32->16 to stay within MI300X's 1024-thread workgroup. MAX_FUSED_SIZE stays 32768. ROCm autotune knobs apply (waves_per_eu, matrix_instr_nonkdim, kpack) but CE is memory-bound so they matter less than for GEMM. Reported CE speedups up to 7.5x vs HF at large vocab/hidden on MI300X (192 GB).",
+   "url": "https://embeddedllm.com/blog/cuda-to-rocm-portability-case-study-liger-kernel"
+  },
+  {
+   "platform": "amd",
+   "source": "Composable Kernel (CK) / MIOpen softmax+loss, hipBLASLt for the FLCE matmul",
+   "notes": "On ROCm the fused-linear part of FLCE dispatches GEMM to hipBLASLt/CK; the softmax/NLL reduction maps to MIOpen softmax or a CK reduction. CK provides tile-based wavefront reductions (LDS) analogous to the CUDA warp-shuffle path.",
+   "url": "https://github.com/ROCm/composable_kernel"
+  },
+  {
+   "platform": "intel",
+   "source": "oneDNN softmax/logsoftmax primitive (CPU + Intel GPU/XPU), XeTLA for fused GEMM+softmax",
+   "notes": "oneDNN logsoftmax primitive = softmax along an axis followed by log, used as the CE building block; optimized for the case where the softmax axis is physically dense; vectorized with AVX2/AVX-512 on CPU and Xe ISA on GPU. Liger runs on Intel XPU with MAX_FUSED_SIZE=4096. XeTLA provides fused flash-style GEMM+softmax tiles for Intel Data Center GPU Max.",
+   "url": "https://uxlfoundation.github.io/oneDNN/dev_guide_softmax.html"
+  },
+  {
+   "platform": "cpu",
+   "source": "oneDNN (AVX-512) / torch.compile Inductor / Eigen / libxsmm TPP",
+   "notes": "Reference CPU CE = log_softmax + nll, both vectorized. oneDNN softmax improved for AVX2/AVX-512; row max + exp + horizontal sum vectorized over the vocab axis, fp32 accumulation. torch.compile (Inductor) fuses log_softmax+nll into a single C++/OpenMP loop. libxsmm TPP exposes a softmax microkernel (JIT) fusable with scale/add. Intel's 'Softmax Optimizations for Xeon' (arXiv:1904.12380) is the canonical CPU softmax-perf reference.",
+   "url": "https://uxlfoundation.github.io/oneDNN/dev_guide_softmax.html"
+  },
+  {
+   "platform": "nvidia",
+   "source": "Milakov & Gimelshein, 'Online normalizer calculation for softmax' (arXiv:1805.02867, NVIDIA)",
+   "notes": "The foundational algorithm (Algorithm 3) every fused CE uses: single-pass fused max+sum via running renormalization, 2 memory reads instead of 3. Basis of FlashAttention's online softmax. Cited directly by Liger.",
+   "url": "https://arxiv.org/abs/1805.02867"
+  },
+  {
+   "platform": "nvidia",
+   "source": "autokernel in-repo references",
+   "notes": "Triton kernel at /home/bud/ditto/KernelBud/autokernel/kernels/cross_entropy.py (one-program-per-row, stable log-softmax+NLL, fp32 load, BLOCK_SIZE=next_pow2(vocab), returns losses.mean()). CUDA C++ at /home/bud/ditto/KernelBud/autokernel/kernels/cuda/cross_entropy.py (one block per row, warp-shuffle max+sum reductions, __expf/__logf intrinsics, BLOCK_SIZE=256, grid-stride over vocab, fp32 accumulate, fp16 input). Reference oracle: /home/bud/ditto/KernelBud/autokernel/reference.py::cross_entropy_ref.",
+   "url": "file:///home/bud/ditto/KernelBud/autokernel/kernels/cross_entropy.py"
+  }
+ ],
+ "perf_baselines": [
+  {
+   "hardware": "A100 80GB",
+   "metric": "speedup + memory reduction vs HuggingFace/torch native CE",
+   "value": ">2x faster and >4x less memory for common vocab (32k,128k); ~3x faster and ~5x less memory at V=163840",
+   "source": "Liger Kernel paper arXiv:2410.10989 (A100 80GB, vocab {40960,81920,122880,163840}, 10 reps, median +/- [0.2,0.8] quantiles)"
+  },
+  {
+   "hardware": "A100 SXM4",
+   "metric": "CE loss fwd/bwd latency + peak memory, Gemma-2-2B V=256k",
+   "value": "CCE fwd 46.4 ms / 1.1 MB vs torch.compile 49.9 ms / 4000 MB vs baseline 81.9 ms / 24000 MB; fwd+bwd: CCE 134.8 ms / 1164 MB vs torch.compile 144.0 ms / 16000 MB vs baseline 208.8 ms / 28000 MB. CE memory 24 GB -> 1 MB; classifier-head training memory 28 GB -> 1 GB",
+   "source": "Apple Cut Cross-Entropy README + arXiv:2411.09009 (A100 SXM4, PyTorch 2.4.1, CUDA 12.4)"
+  },
+  {
+   "hardware": "MI300X (192GB)",
+   "metric": "CE speedup vs HF + end-to-end",
+   "value": "CE up to 7.5x faster at large vocab/hidden; end-to-end fine-tune throughput +10.3% to +26.6%, memory up to -59.8%",
+   "source": "EmbeddedLLM 'Liger Kernels Leap the CUDA Moat' (4-8x MI300X)"
+  },
+  {
+   "hardware": "H100 SXM5",
+   "metric": "softmax (CE building block) HBM throughput, memory-bound",
+   "value": "torch.softmax ~350 GB/s; Triton fused ~820 GB/s (2.3x). Peak HBM3 3.35 TB/s -> fused softmax ~24% of peak BW",
+   "source": "Triton softmax discussion / isztld.com online-softmax writeup (H100 SXM5)"
+  },
+  {
+   "hardware": "A100 (tutorial GPU)",
+   "metric": "fused-softmax GB/s vs naive",
+   "value": "Triton ~1029.9 GB/s (N=1024), ~1371.4 GB/s (N=4096); torch ~1078/1314 GB/s; naive ~355/339 GB/s. ~4x vs Torch-JIT",
+   "source": "Triton official tutorial 02-fused-softmax (M=4096, N=256..12288)"
+  },
+  {
+   "hardware": "A100 80GB",
+   "metric": "FlashAttention-2 attention TFLOPS (online-softmax cousin, for context)",
+   "value": "up to 230 TFLOPS = 73% of theoretical peak; FA1 only 124 TFLOPS (25-40%); FA2 is ~2x FA1 and 3-9x naive PyTorch attention",
+   "source": "FlashAttention-2 paper arXiv:2307.08691 / HazyResearch blog"
+  },
+  {
+   "hardware": "H100 SXM5",
+   "metric": "FlashAttention TFLOPS",
+   "value": "FA2 up to 335 TFLOPS; FA3 up to 740 TFLOPS (75% of H100 fp16 peak)",
+   "source": "FlashAttention-3 paper arXiv:2407.08608 / PyTorch blog"
+  },
+  {
+   "hardware": "general (A100)",
+   "metric": "arithmetic intensity / why CE is memory-bound",
+   "value": "CE moves ~4 bytes/elem for a few FLOPs; arithmetic intensity ~150x below A100 ridge point (156 FLOP/byte for 312 TFLOPS BF16 over 2 TB/s); GPU ~99% memory-wait -> CE is bandwidth-bound, NOT compute-bound",
+   "source": "Chronicals arXiv:2601.02609 / apxml roofline analysis"
+  },
+  {
+   "hardware": "general",
+   "metric": "memory footprint of un-fused logits (motivation)",
+   "value": "Qwen V=151936, N=4*4096: logits = 4*4096*151936*4B = 9.9 GB; Gemma bs=8 seq=4096 V=256k bf16 logits = 16.8 GB",
+   "source": "Chronicals arXiv:2601.02609 / Liger paper arXiv:2410.10989"
+  }
+ ],
+ "correctness": {
+  "dtype_tolerances": "Liger-Kernel test tolerances (de-facto standard): fp32 atol=1e-7, rtol=1e-5; bf16 atol=1e-3, rtol=1e-2 (loss compared in fp32). The autokernel harness (bench.py KERNEL_CONFIGS['cross_entropy']) uses: fp16 atol=1e-2 rtol=1e-2; bf16 atol=2e-2 rtol=2e-2; fp32 atol=1e-5 rtol=1e-5. Because the scalar mean loss is an O(N) reduction, looser fp16/bf16 tolerances than a single log_softmax are appropriate; CCE/Liger keep the loss accumulator in fp32 to stay within these. Key rule: upcast logits to fp32 BEFORE log-softmax (in-place bf16 softmax silently underflows small probabilities).",
+  "numerical_stability": "(1) Online softmax / log-sum-exp (Milakov Alg-3, arXiv:1805.02867): subtract running max m before exp; lse = m + log(d). Never compute exp(logit) directly (overflow for large logits, e.g. >88 in fp32, >11 in fp16). (2) fp32 accumulation for the exp-sum and the loss/grad regardless of input dtype (Liger casts every loaded block .to(tl.float32); CCE auto-upcasts unstable ops). (3) Compute loss as -x[y] + lse (the stable identity) rather than -log(softmax[y]) to avoid log(0)/cancellation. (4) For label smoothing, accumulate scaled_x_sum and apply alpha/V term in fp32. (5) z-loss/lse_square_scale computed from the fp32 lse.",
+  "edge_cases": [
+   "Non-power-of-2 vocab (V=50257 GPT-2, V=32000 LLaMA, V=151936 Qwen, V=128256 Llama-3): BLOCK_SIZE must round up to next_power_of_2(V) with a mask `col < V`; out-of-range lanes must be masked to -inf (for max) and 0 (for sum) or the loss is wrong.",
+   "V > MAX_FUSED_SIZE (e.g. 256k > 32768): single-pass one-program-per-row cannot hold the row in registers; must use chunked/online multi-block accumulation (FLCE) or grid-stride loop, or it OOMs/fails to compile.",
+   "ignore_index targets (default -100): must contribute exactly 0 loss and 0 grad and be excluded from the mean denominator (n_non_ignore). Naive kernels that always divide by N give wrong means when some rows are ignored.",
+   "Overflow: very large logits (e.g. >88 fp32) make exp() = inf without max-subtraction -> NaN loss.",
+   "Underflow / near-zero cancellation: the true-class probability can be ~1e-40; computing log(softmax[y]) directly underflows. Use -x[y]+lse. In bf16 (8-bit mantissa) small softmax probs underflow entirely if not upcast.",
+   "Empty / fully-ignored batch: n_non_ignore = 0 -> division by zero; PyTorch returns NaN (mean) and 0 (sum); kernel must match.",
+   "target index out of [0,V): undefined / OOB read; reference assumes 0<=y<V (autokernel input gen uses randint(0,vocab)).",
+   "weighted mean: denominator is sum(weight[y]) not row count -- easy to get wrong.",
+   "label_smoothing with ignore_index AND weight simultaneously is a known PyTorch corner (issue #69339); few kernels handle all three together."
+  ]
+ },
+ "optimization_knobs": [
+  "NVIDIA/Triton: BLOCK_SIZE = min(MAX_FUSED_SIZE=32768, next_power_of_2(V)); num_warps=32 (or 8 for plain softmax tutorial), num_stages=2-4; one program per row (persistent, stride by num_programs); cast loads to fp32; store gradient in-place into the logits buffer (saves the dX allocation); fuse log-softmax+NLL+backward into one kernel launch.",
+  "NVIDIA/CUDA-C++: one block per row, BLOCK_SIZE=128-256; two-level reduction = __shfl_down_sync warp reduction (max & sum) then shared-memory cross-warp; __expf/__logf fast intrinsics; grid-stride loop over vocab for V>block; vectorize loads (half2/float4) to saturate HBM; fp32 accumulators.",
+  "NVIDIA FLCE / huge vocab: chunk the [BT,V] logits (chunk_size = min(MAX_FUSED_SIZE, ceil(BT*V/(2*H)))); fuse the final Linear (GEMM via cuBLAS/CUTLASS, tensor cores) with CE so logits never hit DRAM; gradient sparsity filtering (CCE) to skip negligible softmax entries.",
+  "AMD/ROCm: wavefront=64, so set num_warps=16 (stay <=1024 threads/workgroup); use LDS for cross-wave reduction; CK/hipBLASLt for the fused GEMM; autotune waves_per_eu, matrix_instr_nonkdim, kpack (mostly relevant to the FLCE matmul, CE itself is BW-bound); MAX_FUSED_SIZE=32768.",
+  "Intel/XPU: MAX_FUSED_SIZE=4096; oneDNN logsoftmax wants the softmax axis physically dense (contiguous vocab); AVX-512/Xe vectorization; XeTLA fused GEMM+softmax tiles for the linear+CE fusion.",
+  "CPU: vectorize the vocab reduction (AVX-512: max, exp via polynomial/SVML, horizontal sum) with fp32 accumulate; parallelize rows over OpenMP threads; torch.compile/Inductor or libxsmm-TPP to fuse log_softmax+nll into one cache-friendly pass; block over vocab for cache locality.",
+  "Universal: because CE is memory-bandwidth-bound (AI ~150x below ridge), the dominant knob is minimizing DRAM traffic -- read each logit once (online softmax = 2 reads not 3, or 1 read if grad computed in the same pass), keep everything else in registers/SRAM, and store gradient in place. Tensor cores only matter for the fused Linear (FLCE), not for CE itself."
+ ],
+ "canonical_shapes": [
+  "GPT-2: N(batch*seq)=4096, V=50257 (non-power-of-2, the classic edge case)",
+  "LLaMA / LLaMA-2: N=4096, V=32000 (or 32768)",
+  "Llama-3 / Llama-3.1: V=128256 (or rounded 128k); seq 2048, batch 4 -> ~2 GB logits saved",
+  "Gemma / Gemma-2: V=256000 (256k); Liger/CCE flagship (bs=8, seq=4096 -> 16.8 GB bf16 logits; CCE 24 GB -> 1 MB)",
+  "Qwen2: V=151936 (-> 9.9 GB logits at N=4*4096)",
+  "Liger paper CE sweep (A100 80GB): V in {40960, 81920, 122880, 163840}; batch sizes {32, 64, 128}",
+  "Triton fused-softmax tutorial: M=4096 rows, N(=V) swept 256 -> 12288",
+  "autokernel harness (bench.py): tiny {batch32,vocab256}, small {256,1024}, medium {1024,4096}, large {4096,32000}, xlarge {8192,50257}, llama {4096,32000}, gpt2 {4096,50257}; edge {1023,32000} and {4096,50257} (non-power-of-2 batch & vocab)"
+ ],
+ "gb10_target": "GB10 (Grace-Blackwell, sm_121, 48 SM, 6144 CUDA cores, 5th-gen tensor cores, ~125 TFLOPS fp16 dense; UNIFIED 128 GB LPDDR5X at only ~273 GB/s) running cross_entropy.\n\nCE is strictly MEMORY-BANDWIDTH-BOUND (arithmetic intensity ~150x below any ridge point; on GB10 ~125 TFLOPS / 0.273 TB/s = ~458 FLOP/byte ridge vs CE's <1 FLOP/byte), so the ~125 TFLOPS tensor cores are IRRELEVANT for the standalone loss -- performance is dictated entirely by the 273 GB/s LPDDR5X bus.\n\nBANDWIDTH-BOUND TARGET: A well-fused kernel (each logit read exactly once, fp32 online log-sum-exp, no softmax materialization) should sustain ~60-80% of 273 GB/s = roughly 165-220 GB/s effective. Lower-bound traffic = read logits [N,V] + read targets [N] + write losses [N] ~= N*V*dtype_bytes. So for fp16 (2 B): \n  - large/llama (N=4096, V=32000, ~0.26 GB read): ~1.2-1.6 ms at ~165-220 GB/s.\n  - gpt2/xlarge (N=8192, V=50257, ~0.82 GB): ~3.7-5.0 ms.\n  Equivalently expect ~165-220 GB/s reported on the harness's bytes_fn (= (N*V + N)*dtype_bytes). bf16 same; fp32 doubles bytes -> ~half the throughput in rows/s but similar GB/s.\n\nREASONING / why not faster: (1) LPDDR5X 273 GB/s is ~12x slower than H100 HBM3 (3.35 TB/s) and ~19x slower than MI300X (5.3 TB/s), so absolute GB/s ceiling is the dominant limit; the H100's ~820 GB/s fused-softmax result scales down to ~273*(820/3350) ~= 67 GB/s if you naively assume the same % of peak, but GB10's simpler memory system and good Triton/Blackwell occupancy on a small (48 SM) part typically lets a clean memory-bound kernel reach a HIGHER fraction of peak (60-80%) than the H100 softmax number (~24% of peak), because there are few SMs to keep fed and the working set per row is tiny. (2) Practical knobs that move the needle: vectorized 128-bit (float4/half8) loads to fully utilize each LPDDR5X transaction, one-program-per-row with BLOCK_SIZE=next_pow2(V) capped at 32768, fp32 accumulation, and computing/storing the gradient in the same pass (avoids a second read in training). (3) For V>32768 (Gemma 256k) GB10 MUST use chunked/online multi-block accumulation or it won't fit a single program -- and there the FLCE fusion (keep the Linear's logits on-chip) is the real win, turning a >16 GB DRAM write into ~0 and making the op compute-bound on the Blackwell tensor cores instead. (4) Don't expect TFLOPS-style numbers: the right success metric on GB10 is \"approaching 273 GB/s effective bandwidth\" and \"matching F.cross_entropy within fp32 atol=1e-5 / bf16 atol=2e-2\", not FLOP utilization.",
+ "sources": [
+  "https://github.com/linkedin/Liger-Kernel/blob/main/src/liger_kernel/ops/cross_entropy.py",
+  "https://deepwiki.com/linkedin/Liger-Kernel/4.1-cross-entropy-and-fused-linear-cross-entropy",
+  "https://arxiv.org/html/2410.10989v2 (Liger Kernel: Efficient Triton Kernels for LLM Training)",
+  "https://arxiv.org/abs/2411.09009 and https://github.com/apple/ml-cross-entropy (Cut Your Losses / Cut Cross-Entropy, ICLR 2025)",
+  "https://arxiv.org/abs/1805.02867 (Milakov & Gimelshein, Online normalizer calculation for softmax)",
+  "https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html and https://github.com/triton-lang/triton/blob/main/python/tutorials/02-fused-softmax.py",
+  "https://docs.pytorch.org/docs/2.12/generated/torch.nn.CrossEntropyLoss.html (ATen/F.cross_entropy semantics)",
+  "https://github.com/pytorch/pytorch/issues/69339 (weight+label_smoothing+ignore_index corner case)",
+  "https://embeddedllm.com/blog/cuda-to-rocm-portability-case-study-liger-kernel (Liger on MI300X / ROCm)",
+  "https://www.amd.com/en/products/accelerators/instinct/mi300/mi300x.html (MI300X 5.325 TB/s, 1307 TFLOPS bf16)",
+  "https://uxlfoundation.github.io/oneDNN/dev_guide_softmax.html and https://oneapi-src.github.io/oneDNN/v2/dev_guide_logsoftmax.html (oneDNN softmax/logsoftmax)",
+  "https://arxiv.org/abs/1904.12380 (Softmax Optimizations for Intel Xeon)",
+  "https://arxiv.org/pdf/2307.08691 (FlashAttention-2) and https://arxiv.org/pdf/2407.08608 (FlashAttention-3) for online-softmax perf context",
+  "https://pytorch.org/blog/peak-performance-minimized-memory/ (torchtune + Liger + torch.compile)",
+  "https://arxiv.org/html/2601.02609v1 (Chronicals -- CE memory-bound roofline, logit memory figures)",
+  "https://www.nvidia.com/en-us/products/workstations/dgx-spark/ and https://www.theregister.com/systems/2026/06/01/nvidia-recasts-gb10-superchip... (GB10: 6144 CUDA cores, 5th-gen tensor cores, 128GB LPDDR5X ~273 GB/s)",
+  "https://www.spheron.network/blog/nvidia-h100-specs/ (H100 SXM 3.35 TB/s); A100 2.0 TB/s",
+  "file:///home/bud/ditto/KernelBud/autokernel/kernels/cross_entropy.py, .../kernels/cuda/cross_entropy.py, .../reference.py, .../bench.py (in-repo references + harness shapes/tolerances)"
+ ]
+}

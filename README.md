@@ -1,263 +1,267 @@
-# AutoKernel
+# VladBud — Cross-Platform Autonomous Kernel Optimization
 
-[![Discord](https://img.shields.io/badge/Discord-Join%20us-5865F2?logo=discord&logoColor=white)](https://discord.gg/UfEyc72t)
+**Give it a PyTorch model on any one machine. It profiles, generates, validates, and
+benchmarks optimized kernels on the hardware you have — and *qualitatively ranks the same
+kernels for hardware you don't*, by researching each target's ISA and climbing a
+confidence ladder of static analysis, analytical models, and simulators.**
 
-**Autoresearch for GPU kernels.** Give it any PyTorch model, go to sleep, wake up to optimized Triton or CUDA C++ kernels.
+VladBud = **[AutoKernel](https://github.com/RightNow-AI/autokernel)** (autonomous GPU
+kernel optimization — the agent edits one file, runs a fixed evaluation, keeps/reverts,
+forever) **+ [`crosskernel/`](crosskernel/)**, an additive layer that makes it
+vendor-portable: AMD ROCm, Intel GPUs, CPU SIMD (AVX-512/AMX/NEON/SVE), and named
+accelerators (TPU, Hexagon, Ascend, Cerebras, Trainium, Tenstorrent).
 
-![AutoKernel Progress](progress.png)
+Built and verified live on an **NVIDIA GB10** (Grace-Blackwell, DGX Spark, `sm_121`).
 
-Inspired by [@karpathy/autoresearch](https://github.com/karpathy/autoresearch) -- which demonstrated autonomous AI agents for LLM training research. AutoKernel applies the same philosophy to GPU kernel optimization: agent modifies one file, runs a fixed evaluation, keeps or reverts, repeats forever.
+---
 
-## How It Works
+## Why this exists
 
-Give AutoKernel any PyTorch model. It will:
+Two hard problems sit under "make a kernel optimizer cross-platform":
 
-1. **Profile** the model to find which GPU kernels are bottlenecks
-2. **Extract** each bottleneck as a standalone Triton or CUDA C++ kernel
-3. **Optimize** each kernel autonomously (edit, benchmark, keep/revert -- forever)
-4. **Verify** end-to-end correctness and report the total speedup
+1. **Portability (P1)** — one agent loop, many targets, each with a different language
+   (Triton / HIP / SYCL / C++ SIMD / Pallas / CSL), compiler, and execution model.
+2. **The hardware-you-don't-have problem (P2)** — you may hold a single NVIDIA card, yet
+   must still *create, validate, and rank* kernels for an AMD MI300X or a TPU you cannot
+   run. **This is the crux** — it's what separates real cross-platform optimization from
+   "just add more backends."
 
-The agent reads `program.md` -- the "research org code" -- which contains comprehensive instructions for autonomous operation. It edits `kernel.py` one kernel at a time, runs `bench.py` (fixed benchmark with 5-stage correctness checks + roofline analysis), and either keeps or reverts the change. The orchestrator decides when to move to the next kernel using Amdahl's law.
+AutoKernel only judges a kernel by *running* it on the local NVIDIA GPU. VladBud answers
+P2 with a **confidence ladder**: cheap static signals reject bad candidates, analytical
+models give a relative ranking, simulators give occasional high-trust validation, and real
+hardware (when present) calibrates everything above it — so one card earns trustworthy
+estimates for targets it can't execute.
 
-Each experiment takes ~90 seconds. That's ~40 experiments/hour, ~320 overnight, across all kernels.
+---
 
-## Quick Start
+## Highlights (all verified on real GB10)
 
-**Requirements:** NVIDIA GPU (tested on H100/A100/RTX 4090), Python 3.10+, [uv](https://docs.astral.sh/uv/).
+- **8/9 kernel types** generated + correctness/stability **PASS on the physical GB10**; the
+  9th (`fused_mlp`) is correctly *flagged* — its fp32 path uses TF32, which the strict gate
+  catches (a true positive, not a miss).
+- The **same kernels ranked for AMD MI300X / Intel Max / TPU v6e with no vendor hardware**
+  (confidence-ladder `RANKED`), and for unowned NVIDIA archs via compile-only `ptxas`.
+- The autotuned Triton matmul **beats cuBLAS on the brand-new Blackwell** by up to **1.43×**
+  (vendor libraries lag new silicon).
+- A **9-kernel reference corpus** (web-researched, cited) is the comparison ground truth.
+- The evaluator survived a **brutal multi-agent code review** (9 confirmed bugs incl. two
+  false-pass holes, all fixed) and a **12-guard adversarial regression suite**.
+- AutoKernel **researches hardware/ISA/docs itself** (e.g. it discovered GB10 lacks
+  TMEM/`tcgen05` and folded that into its generation knowledge).
 
-```bash
-# Install uv (if you don't have it)
-curl -LsSf https://astral.sh/uv/install.sh | sh
+---
 
-# Clone and setup
-git clone https://github.com/RightNow-AI/autokernel.git
-cd autokernel
-uv sync
+## Hardware support
 
-# One-time setup: test data + baselines
-uv run prepare.py
+| Target | Author surface | Validate (no HW) | Rank (no HW) | Status here |
+|---|---|---|---|---|
+| **NVIDIA** (incl. GB10) | Triton / CUDA-C++ | Triton interpreter | ptxas regs/smem, roofline | **measured on GB10** |
+| **AMD ROCm** | Triton / HIP (auto-hipify) | Triton interpreter / CPU ref | roofline (gfx), re-autotune | generated + ladder-ranked |
+| **Intel XPU** | Triton / SYCL | Triton interpreter | roofline (Xe) | generated + ladder-ranked |
+| **CPU** (x86 + ARM) | C++ SIMD / Triton-CPU | **runs natively (universal)** | **llvm-mca / OSACA** + roofline | **measured on Grace CPU** |
+| **Google TPU** | Pallas | Pallas `interpret=True` | Timeloop/MAESTRO | modelled + ladder-ranked |
+| **AWS Trainium** | NKI | `nki.simulate_kernel` | analytical | modelled |
+| **Qualcomm Hexagon** | HVX / hexagon-mlir | `hexagon-sim` ISS | cycle-approx PMU | modelled |
+| **Huawei Ascend** | Ascend C | CPU-twin (`ICPU_RUN_KF`) | CAModel | modelled |
+| **Cerebras** | CSL | **cycle-accurate fabric sim** | same (perf too!) | modelled |
+| **Tenstorrent** | TT-Metalium | `ttsim` (executes kernels) | ttsim + analytical | modelled |
 
-# Profile a model (ships with GPT-2, LLaMA, BERT -- no transformers needed)
-uv run profile.py --model models/llama_7b.py --class-name LlamaModel \
- --input-shape 1,512 --dtype float16
+"measured" = generated, built, validated, and timed on local hardware. "ladder-ranked" =
+correctness path + analytical roofline with **no vendor hardware present**. "modelled" =
+the target carries its specs, validation method, and simulator in the spec DB.
 
-# Extract top bottleneck kernels
-uv run extract.py --top 5
+---
 
-# Verify benchmark works
-uv run bench.py
-```
+## Setup
 
-## Running the Agent
+**Requirements:** a GPU with a matching PyTorch build, Python 3.10+, a C/C++ compiler
+(g++/clang). Optional: `llvm-mca`, `ptxas`/`nvcc`, `ninja` (for the CPU `load_inline`
+build).
 
-Spin up Claude, Codex, or any coding agent in this directory:
-
-```
-Read program.md and let's kick off a new experiment. Start with setup.
-```
-
-The agent will:
-1. Profile your model and present the optimization plan
-2. Create a branch (e.g., `autokernel/mar10-llama7b`)
-3. Optimize each bottleneck kernel in priority order
-4. Verify end-to-end correctness and report total speedup
-
-`program.md` is intentionally comprehensive so the agent can run 10+ hours without getting stuck. It includes a 6-tier optimization playbook, decision framework, crash handling, and Amdahl's law reasoning.
-
-## The Pipeline
-
-```
-                 profile.py              extract.py           bench.py (loop)         verify.py
-Any PyTorch  ──>  Rank kernels  ──>  Generate baseline  ──>  Optimize each  ──>  End-to-end
-   model          by GPU time       Triton/CUDA kernels     kernel (agent)       verification
-```
-
-| Tool | What it does |
-|------|-------------|
-| `profile.py` | Profiles any PyTorch model with `torch.profiler`, ranks kernels by GPU time, classifies as compute/memory-bound |
-| `extract.py` | Extracts top-N bottleneck kernels into standalone Triton or CUDA C++ kernel files (`--backend triton\|cuda`) |
-| `orchestrate.py` | Multi-kernel scheduler: decides which kernel to optimize next using Amdahl's law, tracks aggregate progress |
-| `bench.py` | Fixed benchmark: 5-stage correctness (smoke, shape sweep, numerical stability, determinism, edge cases) + performance + roofline |
-| `verify.py` | Plugs optimized kernels back into the model, checks end-to-end correctness, reports total speedup |
-
-## Supported Kernels
-
-9 kernel types covering the core operations of modern deep learning:
-
-| Kernel | Description | Key Metric |
-|--------|-------------|------------|
-| **matmul** | Dense matrix multiplication (M x K) @ (K x N) | TFLOPS |
-| **softmax** | Row-parallel numerically stable softmax | GB/s |
-| **layernorm** | Layer normalization with affine transform | GB/s |
-| **rmsnorm** | RMS normalization (LLaMA-style) | GB/s |
-| **flash_attention** | Scaled dot-product attention with causal masking | TFLOPS |
-| **fused_mlp** | SwiGLU-style fused MLP (gate + up + down) | TFLOPS |
-| **cross_entropy** | Fused cross entropy loss | GB/s |
-| **rotary_embedding** | Rotary position embeddings (RoPE) | GB/s |
-| **reduce** | Parallel reduction (sum) | GB/s |
-
-Each has a PyTorch reference in `reference.py`, a starter Triton kernel in `kernels/`, and a starter CUDA C++ kernel in `kernels/cuda/`.
-
-## Example Models
-
-Self-contained model definitions ship with AutoKernel (no `transformers` library needed):
-
-| Model | File | Params | Usage |
-|-------|------|--------|-------|
-| GPT-2 Small | `models/gpt2.py` | 124M | `--class-name GPT2 --input-shape 1,1024` |
-| LLaMA (compact) | `models/llama_7b.py` | 160M | `--class-name LlamaModel --input-shape 1,512` |
-| LLaMA 7B | `models/llama_7b.py` | 7B | `--class-name LlamaModel7B --input-shape 1,2048` |
-| BERT-base | `models/bert_base.py` | 110M | `--class-name BertModel --input-shape 8,512` |
-| Custom | `models/custom.py` | -- | Template for your own model |
-
-For HuggingFace models (`uv sync --extra models`):
+> **GB10 / Blackwell note (important):** the GB10's `sm_121` needs **CUDA 13 wheels
+> (`cu130`)** — `torch 2.12+cu130` + `triton 3.7`. The base repo's `pyproject.toml` pins the
+> `cu128` index, which is **wrong for Blackwell** (it stalls on multi-GB downloads and, even
+> if it completed, is the wrong CUDA). On a DGX Spark, use the system Python that already has
+> the cu130 stack and run scripts with `python3 …` (not `uv run`). Hardware-aware dependency
+> selection is part of the cross-platform story — see `CROSSKERNEL_DESIGN.md` §2.
 
 ```bash
-uv run profile.py --module transformers --class-name AutoModelForCausalLM \
- --pretrained meta-llama/Llama-2-7b-hf --input-shape 1,2048 --dtype float16
+git clone https://github.com/BudEcosystem/VladBud.git
+cd VladBud
+
+# Base AutoKernel deps (on non-Blackwell NVIDIA, the documented path works):
+uv sync                       # or use a torch build matching your GPU
+pip install ninja             # for the crosskernel CPU backend's load_inline build
+
+# One-time AutoKernel setup (test data + baselines):
+python3 prepare.py
 ```
 
-## KernelBench Integration
+---
 
-AutoKernel integrates with [KernelBench](https://github.com/ScalingIntelligence/KernelBench),
-the standard benchmark for evaluating AI-generated GPU kernels (250+ problems across 4 difficulty
-levels). While most KernelBench evaluations use one-shot LLM generation, AutoKernel runs
-**50-300+ iterative refinement experiments per problem** -- systematically exploring the
-optimization space instead of guessing.
+## Quick start
+
+### CrossKernel (the cross-platform system)
 
 ```bash
-# Install KernelBench dependencies
-uv sync --extra kernelbench
+export PATH=$HOME/.local/bin:$PATH        # so load_inline finds ninja
 
-# Fetch Level 1 problems from HuggingFace
-uv run kernelbench/bridge.py fetch --source hf --level 1
-
-# Set up a specific problem for optimization
-uv run kernelbench/bridge.py setup --level 1 --problem 1 --source hf
-
-# Evaluate (correctness + speedup vs PyTorch reference)
-uv run kernelbench/bench_kb.py
-
-# Batch score an entire level (computes fast_p metric)
-uv run kernelbench/scorer.py --level 1
+python3 -m crosskernel.run --all          # REAL verification: all 9 kernels on every local target
+python3 -m crosskernel.run matmul         # one kernel across local (measured) + remote (ladder-estimated)
+python3 -m crosskernel.tests.adversarial  # evaluator trust-anchor regression suite (12 guards)
+python3 -m crosskernel.research           # hardware/ISA knowledge cards (incl. unowned targets)
+python3 -m crosskernel.demo               # foundational thesis demo (create+validate+rank, incl. unowned HW)
+python3 crosskernel/targets.py            # hardware model + local detection + roofline
 ```
 
-The agent reads `kernelbench/program_kb.md` for KernelBench-specific optimization instructions:
-how to write `ModelNew` classes, when to use CUDA C++ vs Triton, fusion strategies per problem
-level, and the edit-bench-keep/revert loop adapted for the KernelBench `fast_p` metric.
-
-| Tool | What it does |
-|------|-------------|
-| `kernelbench/bridge.py` | Loads problems from HuggingFace or local repo, caches them, generates starter `kernel.py` |
-| `kernelbench/bench_kb.py` | Evaluates `ModelNew` vs `Model`: 5-trial correctness + CUDA event timing + stability + determinism |
-| `kernelbench/scorer.py` | Batch evaluation across a level, computes `fast_p` at thresholds (1.0x, 1.5x, 2.0x, 3.0x, 5.0x) |
-| `kernelbench/program_kb.md` | Agent instructions for KernelBench mode |
-
-## HuggingFace Kernels Export
-
-Export optimized kernels to the [HuggingFace Hub](https://huggingface.co/docs/kernels/en/index)
-for easy distribution. Users can then load your kernels with a single line:
-
-```python
-from kernels import get_kernel
-module = get_kernel("your-username/kernel-name")
-```
+### AutoKernel (the base optimization loop)
 
 ```bash
-# Export an optimized CUDA kernel
-uv run export_hf.py --name my_matmul
+# Profile any PyTorch model, rank kernels by GPU time:
+python3 profile.py --model models/llama_7b.py --class-name LlamaModel --input-shape 1,512 --dtype float16
+python3 extract.py --top 5                 # extract bottleneck kernels into workspace/
+python3 bench.py                           # 5-stage correctness + roofline on one kernel
 
-# Upload to Hub (requires `pip install kernels` and `huggingface-cli login`)
-cd workspace/hf_export/my_matmul
-kernels upload . --repo_id your-username/my_matmul
+# Then run an agent (Claude Code / Codex) in this dir:  "Read program.md and start a new experiment."
 ```
 
-## Project Structure
+---
+
+## The CrossKernel system
+
+Additive (`crosskernel/`, ~3k lines) — it imports nothing from AutoKernel's frozen harness
+(`bench.py`, `reference.py`, …) and never modifies it, so the base NVIDIA+Triton flow keeps
+working unchanged.
+
+| Module | Role |
+|---|---|
+| `targets.py` | vendor-neutral `HardwareTarget` + **data-driven** spec DB (15 targets, 11 vendors) + local detection + roofline |
+| `research.py` | autokernel **researches hardware/ISA/architecture** → `KnowledgeCard` (curated playbook + corpus + live-web hook) that steers generation |
+| `corpus/` | the **reference-kernel corpus** — 9 web-researched, cited cross-platform references + per-hardware accuracy/stability/perf baselines |
+| `generate.py` | research-informed **kernel generation** per (kernel, target): Triton (NVIDIA/AMD/Intel) + C++/SIMD (CPU); `materialize()` → callable |
+| `evaluate.py` | target-parametric **evaluator**: fp64-oracle accuracy + adversarial stability + measured/ladder-estimated performance vs corpus |
+| `ladder.py` | the **confidence ladder**: Rung 0 reject → 1 static → 2 correctness → 3 analytical → 4 sim → 5 real-HW |
+| `analysis/static.py` | hardware-free signals: compiler vectorization report, **llvm-mca**, **ptxas -v** |
+| `backends/` | `Backend` registry (build·validate·time·static_analyze); **`cpu-cpp`** universal local backend |
+| `run.py` | end-to-end **orchestration**: research → generate → evaluate → compare across local + remote targets |
+| `tests/adversarial.py` | the evaluator's **adversarial regression suite** (12 guards against false-pass / reward-hacks) |
+
+### Methodology in three pieces
+
+**1. The confidence ladder (answer to P2).** No single technique both validates *and* ranks
+a kernel for absent hardware, so candidates climb a ladder of ascending cost and trust:
+
+| Rung | Technique | Needs target HW? | Signal |
+|---|---|---|---|
+| 0 Static reject | anti-pattern + reward-hack screen | no | reject only |
+| 1 Static signals | CPU: vec-report + **llvm-mca**; GPU: **ptxas -v** regs/spills, Triton IR | **no** (compile only) | perf proxy |
+| 2 Correctness | CPU ref / Triton interpreter / **functional sim** (NKI, Pallas, ttsim, …) | **no** | correctness |
+| 3 Analytical | **roofline**; Timeloop/MAESTRO/SCALE-Sim for systolic | **no** (spec sheet) | perf rank |
+| 4 Cycle sim | Accel-Sim (NVIDIA), Cerebras fabric sim, … | **no**, slow | perf |
+| 5 Real hardware | `do_bench` / measure on the device | **yes** | ground truth |
+
+Two principles: optimize for **relative rank**, not absolute latency; and **calibrate down
+the ladder** whenever real hardware is touched.
+
+**2. The fp64 oracle (correctness done right).** AutoKernel's elementwise `allclose(atol=1e-4)`
+mis-FAILs *correct* matmuls at near-zero output elements (two valid reduction orders disagree
+by a few ULP). VladBud compares against the **true fp64 result rounded to the kernel's output
+dtype** with a relative-Frobenius metric — robust to near-zero cancellation *and* to overflow
+(where inf is the correct answer and must match), while still catching silent precision
+downgrades (the `fused_mlp` TF32 case).
+
+**3. The evaluator is an adversarial boundary.** Every documented kernel-gen system that
+trusted a naive harness produced inflated or fraudulent speedups (Sakana's recycled-output
+"150×"; METR's timer monkey-patching). The evaluator never benchmarks a kernel that failed
+correctness, flags physically-impossible `>100%-of-peak` readings, carries ±2× uncertainty on
+theoretical CPU peaks, tags every cross-target result with its confidence rung — and is
+locked down by `tests/adversarial.py` (broken / cheating / unverifiable kernels all FAIL).
+
+---
+
+## Real-device verification (NVIDIA GB10)
+
+`python3 -m crosskernel.run --all` — generated, built, validated, and benchmarked on the
+physical device (% of the *relevant* roofline ceiling: compute for matmul-class, bandwidth
+for normalization/reduction-class):
+
+| kernel | accuracy | stability | performance (GB10) | bound | corpus reference |
+|---|---|---|---|---|---|
+| matmul | PASS | PASS | ~69 TFLOPS, 55% | compute | A100 cuBLAS ~250 TFLOPS |
+| softmax | PASS | PASS | ~217 GB/s, 79% | memory | H100 Triton ~820 GB/s |
+| layernorm | PASS | PASS | ~203 GB/s, 74% | memory | H100 Triton 765 GB/s |
+| rmsnorm | PASS | PASS | ~211 GB/s, 77% | memory | A100 1365 GB/s |
+| reduce | PASS | PASS | ~208 GB/s, 76% | memory | (bandwidth-bound) |
+| rotary_embedding | PASS | PASS | ~111 GB/s, 41% | memory | A100 ~8× fused |
+| cross_entropy | PASS | PASS | ~226 GB/s, 83% | memory | A100 >2× |
+| fused_mlp | **FAIL** | PASS | flagged (TF32 fp32) | compute | GB10 ~91 TFLOPS |
+| flash_attention | PASS | PASS | ~75 TFLOPS, 60% | compute | H100 FlashAttention-3 |
+
+> GB10 (DGX Spark) is power-capped and **thermally throttles under sustained load** (matmul
+> measured 69 TFLOPS cool → 50 TFLOPS after a long run). Correctness is stable; absolute
+> TFLOPS vary — which is exactly why the harness reports confidence and the design calls for
+> clock-locking. Full evidence: [`crosskernel/VERIFICATION.md`](crosskernel/VERIFICATION.md).
+
+---
+
+## How it was built (and the workflows used)
+
+Research → design → build → review → fix → verify, with **dynamic multi-agent workflows** for
+the fan-out phases:
+
+1. **Research** (5 parallel agents, ~40 cited sources) — AMD/Intel GPU stacks, non-GPU
+   accelerators + simulators, CPU SIMD + static analysis, hardware-free perf estimation,
+   portable IRs + agentic-kernel-gen prior art.
+2. **Reference corpus** (10-agent workflow) — canonical implementations + baselines per kernel.
+3. **Build** — the 16-module system, GB10-verified at each step.
+4. **Brutal review** (multi-agent workflow, dimensions → find → adversarially verify each
+   finding) → 9 confirmed bugs incl. two evaluator false-passes → all fixed.
+5. **Fix-validation** (second review workflow) → confirmed fixes correct, 2 LOW refinements →
+   fixed. Locked down by the adversarial regression suite.
+
+---
+
+## Project structure
 
 ```
-autokernel/
-  kernel.py             the file the agent modifies (one kernel at a time)
-  program.md            agent instructions -- the "research org code"
+VladBud/
+  crosskernel/             ← the cross-platform system (additive)
+    targets.py             hardware model + data spec DB + detection + roofline
+    research.py            hardware/ISA research → KnowledgeCard
+    generate.py            per-target kernel generation
+    evaluate.py            target-parametric evaluator (fp64 oracle + ladder)
+    ladder.py              the confidence ladder
+    run.py                 end-to-end orchestration (run --all)
+    analysis/static.py     llvm-mca / ptxas / vectorization-report
+    backends/              Backend registry + cpu-cpp universal backend
+    corpus/data/*.json     9 researched reference kernels + baselines
+    tests/adversarial.py   evaluator trust-anchor regression suite
+    demo.py                foundational thesis demo
+    README.md  VERIFICATION.md
+  CROSSKERNEL_DESIGN.md    ← architecture + methodology (design doc)
 
-  bench.py              fixed benchmark + 5-stage correctness harness
-  reference.py          PyTorch reference implementations (ground truth)
-  prepare.py            one-time setup: test data, baselines
-
-  profile.py            profile any PyTorch model, rank kernels by GPU time
-  extract.py            extract bottleneck kernels into workspace/
-  orchestrate.py        multi-kernel scheduler (Amdahl's law)
-  verify.py             end-to-end model verification + speedup report
-  export_hf.py          export optimized kernels to HuggingFace Kernels format
-  analysis.py           experiment visualization (generates progress.png)
-
-  kernels/              starter Triton kernels (9 types)
-  kernels/cuda/         starter CUDA C++ kernels (9 types, tensor core accelerated)
-  kernelbench/          KernelBench integration (bridge, eval harness, scorer)
-  models/               self-contained model definitions (GPT-2, LLaMA, BERT)
-  workspace/            runtime artifacts (gitignored)
+  kernel.py program.md bench.py reference.py prepare.py   ← AutoKernel base (frozen harness)
+  profile.py extract.py orchestrate.py verify.py
+  kernels/  kernels/cuda/  kernelbench/  models/
 ```
 
-## Design Choices
+See [`CROSSKERNEL_DESIGN.md`](CROSSKERNEL_DESIGN.md) for the full architecture and the
+portable-representation decision (tile-DSL source + a PJRT/IREE-HAL-style HAL, *not* a single
+IR), and [`program.md`](program.md) for the AutoKernel agent's operating manual.
 
-**Dual backend: Triton + CUDA C++.** Triton for fast iteration (Python-like syntax, compiles in seconds). CUDA C++ for maximum performance (direct access to tensor cores via `wmma`, PTX intrinsics, shared memory bank-conflict-free layouts). Triton regularly reaches 80-95% of cuBLAS; CUDA C++ can match or exceed it. Both backends share the same `kernel_fn()` interface -- `bench.py` runs identically on either.
-
-**Correctness first.** The benchmark checks kernel output against PyTorch before measuring performance. A fast but wrong kernel is immediately reverted. This prevents the agent from "optimizing" by producing garbage.
-
-**Amdahl's law orchestration.** The orchestrator prioritizes by impact. A 1.5x speedup on a 60% kernel (1.25x end-to-end) beats a 3x speedup on a 5% kernel (1.03x end-to-end). It moves on when diminishing returns set in.
-
-**Single file to modify.** The agent only touches `kernel.py`. Scope stays manageable, diffs reviewable, reverts clean.
-
-**TSV logging.** Results go to a plain `results.tsv` file. Human-readable, git-friendly, trivially parseable, no infrastructure.
-
-## Results Format
-
-Every experiment is logged to `results.tsv` (tab-separated):
-
-| Column | Description |
-|--------|-------------|
-| `experiment` | Sequential experiment number (0 = baseline) |
-| `tag` | Short identifier |
-| `kernel_type` | Which kernel (e.g., `matmul`) |
-| `throughput_tflops` | Measured throughput (higher is better) |
-| `latency_us` | Execution time in microseconds |
-| `pct_peak` | Percentage of GPU theoretical peak |
-| `speedup_vs_pytorch` | Speedup vs PyTorch/cuBLAS |
-| `correctness` | PASS, FAIL, TIMEOUT, or CRASH |
-| `peak_vram_mb` | Peak GPU memory usage |
-| `description` | What was tried |
+---
 
 ## Credits
 
-This project is **autoresearch for GPU kernels** -- directly inspired by Andrej Karpathy's [autoresearch](https://github.com/karpathy/autoresearch), the original experiment in autonomous AI research agents for LLM training. Karpathy showed that an AI agent can run hundreds of experiments overnight, methodically exploring a search space and logging every result. AutoKernel applies that same loop -- agent edits one file, runs a fixed evaluation, keeps or reverts -- to the domain of GPU kernel optimization with Triton and native CUDA C++.
-
-**KernelBench** integration is based on the work of Simon Guo, Sean Resta, et al. at Stanford's Scaling Intelligence Lab. Their paper ["KernelBench: Can LLMs Write GPU Kernels?"](https://arxiv.org/abs/2502.10517) (2025) established the standard benchmark for evaluating AI-generated GPU kernels. AutoKernel extends this by applying iterative optimization (300+ experiments per problem) instead of one-shot generation. KernelBench dataset and evaluation protocol: [ScalingIntelligence/KernelBench](https://github.com/ScalingIntelligence/KernelBench).
-
-Built by [RightNow AI](https://www.rightnowai.co). For enterprise GPU optimization, check out [RightNow Enterprise](https://www.rightnowai.co/forge).
-
-## Changelog
-
-### v1.3.0
-- AMD ROCm GPU support: MI300X, MI325X, MI350X, MI355X detection and specs (thanks [@andyluo7](https://github.com/andyluo7))
-- Fixed `verify.py` SyntaxError on Python 3.13+
-- Fixed CUDA flash_attention ignoring `sm_scale` parameter
-- Fixed CUDA cross_entropy returning wrong dtype
-- Fixed Triton rotary_embedding broadcasting truncation
-- Fixed Triton reduce output shape for non-last-dim reductions
-
-### v1.2.0
-- Enhanced profiler: `--export-trace`, `--memory-snapshot`, `--torch-compile-log` flags
-- HuggingFace Kernels export via `export_hf.py`
-
-### v1.1.0
-- Native CUDA C++ backend with 9 starter kernels (tensor cores, warp intrinsics, shared memory tiling)
-- KernelBench integration (250+ standardized GPU kernel problems)
-- `--backend triton|cuda` flag for `extract.py`
-
-### v1.0.0
-- Initial release: Triton kernel optimization pipeline with 5-stage correctness harness
-
-See [CHANGELOG.md](CHANGELOG.md) for full details.
+Built on **[AutoKernel](https://github.com/RightNow-AI/autokernel)** by RightNow AI —
+"autoresearch for GPU kernels," itself inspired by Andrej Karpathy's
+[autoresearch](https://github.com/karpathy/autoresearch). KernelBench integration is based on
+Stanford Scaling Intelligence Lab's
+[KernelBench](https://github.com/ScalingIntelligence/KernelBench) (Ouyang, Guo, et al.). The
+cross-platform layer is grounded in ~40 cited primary sources across the AMD ROCm/HIP, Intel
+oneAPI/SYCL, Triton, TPU/Pallas, Hexagon, Ascend, Cerebras, and CPU-SIMD ecosystems
+(summarized in `CROSSKERNEL_DESIGN.md`).
 
 ## License
 
-MIT
+MIT (inherited from AutoKernel).

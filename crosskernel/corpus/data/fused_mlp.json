@@ -1,0 +1,247 @@
+{
+ "kernel_type": "fused_mlp",
+ "math": "SwiGLU-style fused MLP (gated MLP). Given input x \u2208 R^{M\u00d7d_model} (M = batch*seq tokens), gate weight W_gate \u2208 R^{d_ff\u00d7d_model}, up weight W_up \u2208 R^{d_ff\u00d7d_model}, down weight W_down \u2208 R^{d_model\u00d7d_ff}:\n\n  gate = x @ W_gate^T            # [M, d_ff]\n  up   = x @ W_up^T             # [M, d_ff]\n  hidden = act(gate) \u2299 up        # elementwise; act = SiLU by default (LLaMA/Mistral/Qwen)\n  out  = hidden @ W_down^T       # [M, d_model]\n\nThis matches reference.fused_mlp_ref exactly: `(act(x @ w_gate.T) * (x @ w_up.T)) @ w_down.T`, and the bench shape convention is M=size[\"batch\"], K=d_model=size[\"dim\"], N=d_ff=size[\"hidden\"], with no bias (LLaMA uses bias=False). Activations (ATen / F.silu / F.gelu semantics, the oracle the harness must match):\n  \u2022 SiLU / Swish-\u03b2=1:  silu(z) = z * sigmoid(z) = z / (1 + e^{-z}). This is the canonical SwiGLU gate (Shazeer 2020, GLU Variants Improve Transformer).\n  \u2022 GELU (tanh approx, the one Liger/HF use):  gelu(z) \u2248 0.5\u00b7z\u00b7(1 + tanh(\u221a(2/\u03c0)\u00b7(z + 0.044715\u00b7z\u00b3)));  exact GELU = 0.5\u00b7z\u00b7(1 + erf(z/\u221a2)).\n  \u2022 relu2 (squared ReLU, used by some models & FlashAttention's FusedDenseSqreluDense):  relu(z)^2.\n\nGeneral gated form (Shazeer 2020 / oneDNN Gated-MLP / cuDNN GEMM+SwiGLU): with x1 = W\u00b7x (+b), x2 = V\u00b7x (+c):  y = act(x1) \u2299 x2, then down-project. SwiGLU=act:Swish, GeGLU=act:GELU, REGLU=act:ReLU. NOTE the gate/up symmetry: the activation is applied to the GATE branch (W_gate), the UP branch (W_up) is the linear multiplicand \u2014 both orderings appear in the wild (HF LlamaMLP applies SiLU to gate_proj; vLLM/cuDNN pack [up|gate] or [gate|up] interleaved and apply swish to the gate half), so a generated kernel must match the reference's branch assignment. Backward (for training kernels): dgate = dy\u2299up\u2299act'(gate), dup = dy\u2299act(gate); Liger recomputes act(gate) in backward instead of storing it (saves ~1.6\u00d7 peak memory).",
+ "reference_impls": [
+  {
+   "platform": "portable",
+   "source": "Liger-Kernel (LinkedIn) \u2014 swiglu.py / geglu.py (LigerSiLUMulFunction)",
+   "notes": "Canonical Triton fused SwiGLU/GeGLU. Fuses the elementwise act\u2299up into one Triton kernel with IN-PLACE overwrite; recomputes SiLU/GELU in backward to cut ~1.6x peak memory. Tensors reshaped to 2D (B*T, H), one program per row. fp32 accumulation for the multiply-add even with bf16 inputs. Tolerances used in CI: fp32 atol=1e-7 rtol=1e-5; bf16 atol=1e-3 rtol=1e-2 (paper Table/footnote). Tests both power-of-2 and irregular shapes. Does NOT fuse the GEMMs \u2014 gate/up/down are cuBLAS matmuls, only activation+mul fused.",
+   "url": "https://github.com/linkedin/Liger-Kernel"
+  },
+  {
+   "platform": "nvidia",
+   "source": "cuDNN Frontend \u2014 GEMM + SwiGLU fusion (SM100/Blackwell)",
+   "notes": "Persistent batched GEMM fused with SwiGLU epilogue, single pass, outputs AB12 [M,N,L] and SwiGLU C [M,N/2,L]. Pairs consecutive 32-col blocks along N: C[:,bG:(b+1)G]=X_b\u00b7swish(G_b), G=32; requires N divisible by 64. fp32 accumulator (or fp16). Inputs fp16/bf16/fp8(e4m3/e5m2)/fp4. Default tile (TILE_M,TILE_N)=(128,128), TILE_M\u2208{128,256}, cluster (2,2) when TILE_M=256.",
+   "url": "https://docs.nvidia.com/deeplearning/cudnn/frontend/latest/fe-oss-apis/gemm_fusions/gemm_swiglu.html"
+  },
+  {
+   "platform": "nvidia",
+   "source": "CUTLASS / CuTe \u2014 GemmUniversalGated + EVT epilogue (gated SiLU)",
+   "notes": "CUTLASS supports gated activations (SiLU/GELU) with fp8/fp16 in regular and grouped GEMM via the Epilogue Visitor Tree (EVT). TensorRT-LLM uses cutlass::gemm::kernel::GemmUniversalGated to fuse the MLP up/gate GEMM with activation in one CUTLASS kernel. Blackwell (SM100) GEMM uses Tensor Memory (TMEM) + 5th-gen tensor cores.",
+   "url": "https://github.com/NVIDIA/cutlass"
+  },
+  {
+   "platform": "nvidia",
+   "source": "vLLM / SGLang \u2014 silu_and_mul / gelu_and_mul CUDA kernel (_custom_ops)",
+   "notes": "Two-kernel SwiGLU MLP (vs 4-kernel naive PyTorch): GEMM produces concatenated [gate|up] of width 2*d_ff, then silu_and_mul fuses act+mul: out[..,:d]=silu(x[..,:d])*x[..,d:] with d=x.shape[-1]//2, then down GEMM. fp32 intermediate accumulation. SGLang's DeepFusionKernel/persistent_masked_m_silu_mul_quant additionally fuses FP8 quant for MoE.",
+   "url": "https://docs.vllm.ai/en/latest/api/vllm/model_executor/layers/activation.html"
+  },
+  {
+   "platform": "nvidia",
+   "source": "FlashAttention (Dao-AILab) \u2014 flash_attn/ops/fused_dense.py: GatedMlp, FusedMLP, FusedDenseSqreluDense",
+   "notes": "GatedMlp (silu/gelu gate), FusedMLP (fused dense+bias+gelu via cuBLASLt), FusedDenseSqreluDense (Triton squared-ReLU MLP, sqrelu_fwd). Uses cuBLASLt epilogue for GEMM+bias+activation; fp32 accumulate. Reference for the relu2/sqrelu variant.",
+   "url": "https://github.com/Dao-AILab/flash-attention/blob/main/flash_attn/ops/fused_dense.py"
+  },
+  {
+   "platform": "nvidia",
+   "source": "NVIDIA Transformer Engine \u2014 advanced MoE/MLP fusion kernels (CUTLASS/CuTe, Blackwell)",
+   "notes": "Swizzles up & gate weights into interleaved layout so one GEMM epilogue tile accesses both paths, applies Swish to gate, multiplies with up \u2192 SwiGLU output, optionally fused with MXFP8/NVFP4 quant. Up to 1.3x fwd / 2.1x bwd vs unfused TE baseline on GB200.",
+   "url": "https://developer.nvidia.com/blog/boosting-moe-training-throughput-with-advanced-fusion-kernels"
+  },
+  {
+   "platform": "nvidia",
+   "source": "Triton matmul tutorial (matmul + leaky_relu epilogue) \u2014 the portable GEMM template",
+   "notes": "Official Triton GEMM tutorial with autotuned BLOCK_M/N/K, GROUP_M L2-swizzling, fp32 accumulator, and a fused activation epilogue (leaky_relu) \u2014 the canonical template a generated SwiGLU GEMM kernel is built from. tl.dot accumulates over K in fp32.",
+   "url": "https://triton-lang.org/main/getting-started/tutorials/03-matrix-multiplication.html"
+  },
+  {
+   "platform": "portable",
+   "source": "fattorib/fusedswiglu \u2014 fused SwiGLU Triton (fwd+bwd)",
+   "notes": "FusedSwiGLU: bf16 matmul + fp32 accumulate. FastAccumFusedSwiGLU: fp16 matmul with optional fp16/fp32 accumulate for consumer GPUs. Benchmarked RTX 4070, batch=4, seq=2048, d_ff=3\u00d7d_model.",
+   "url": "https://github.com/fattorib/fusedswiglu"
+  },
+  {
+   "platform": "portable",
+   "source": "bassrehab/triton-kernels \u2014 fused SwiGLU (silu(gate)*up) with roofline analysis",
+   "notes": "Fused silu-gated linear, fp16, LLaMA-7B shapes (d=4096,d_ff=11008,seq=2048). Reports A100-SXM 0.11ms, 1223 GB/s (79% peak), 1.6x vs PyTorch.",
+   "url": "https://github.com/bassrehab/triton-kernels"
+  },
+  {
+   "platform": "amd",
+   "source": "hipBLASLt \u2014 SWISH/SiLU GEMM epilogue (ROCm 7.0+)",
+   "notes": "hipblasLtMatmul() epilogue supports GELU, ReLU, Swish(SiLU), Clamp. Fused Swish/SiLU GEMM via HIPBLASLT_EPILOGUE_SWISH_EXT / SWISH_BIAS_EXT (ROCm 7.0.0/7.0.1). Dtypes fp32/fp16/bf16/fp8/bf8. Used to fuse gate/up GEMM+SiLU on MI300X.",
+   "url": "https://rocm.docs.amd.com/projects/hipBLASLt/en/latest/what-is-hipBLASLt.html"
+  },
+  {
+   "platform": "amd",
+   "source": "AMD Composable Kernel (CK) + AITER \u2014 fused gated MLP / silu_and_mul",
+   "notes": "CK provides device GEMM+activation templates (SiLU/GELU) and grouped GEMM for MoE; selectable as hipBLASLt 'CK' backend for autotuning. AITER has fused silu+mul(+fp8 quant) for batched MoE on ROCm. GEAK HIP agent auto-optimized a SwiGLU kernel to 1.68x over baseline on MI300X.",
+   "url": "https://github.com/ROCm/composable_kernel"
+  },
+  {
+   "platform": "intel",
+   "source": "oneDNN Graph API \u2014 Gated-MLP (SwiGLU) pattern",
+   "notes": "FFN(src,W1,W2,V)= (src\u00b7W1 \u2299 Swish(src\u00b7W2))\u00b7V, Swish(x)=x\u00b7sigmoid(x). 4 MatMuls (up, gate, optional act, down). dtypes f32/bf16/f16. CRITICAL: for bf16/f16 the up & gate MatMul outputs must be f32 to preserve intermediate accuracy, then TypeCast back before down MatMul. Reference impl on Intel CPU (AVX-512/AMX) and Xe GPU.",
+   "url": "https://uxlfoundation.github.io/oneDNN/dev_guide_graph_gated_mlp.html"
+  },
+  {
+   "platform": "intel",
+   "source": "Intel XeTLA + vllm-xpu-kernels (SiLU-and-mul, mul-and-SiLU, SwigluOAI)",
+   "notes": "XeTLA: SYCL/ESIMD GEMM templates with configurable tiling/fusion policies for Xe GPU (PVC/Battlemage). vLLM XPU kernels implement silu_and_mul / gelu_and_mul / SwigluOAI for Intel GPUs via SYCL+oneDNN.",
+   "url": "https://github.com/intel/xetla"
+  },
+  {
+   "platform": "cpu",
+   "source": "PyTorch Inductor (torch.compile) \u2014 SwiGLU epilogue fusion + oneDNN/libxsmm GEMM",
+   "notes": "Inductor lowers SwiGLU to oneDNN/MKL GEMM (CPU) or Triton template (GPU) with epilogue fusion of silu+mul via the pattern matcher (torch._inductor.pattern_matcher); single fused kernel improves throughput ~8% on the silu+quant subgraph. CPU path emits C++/OpenMP + libxsmm microkernels.",
+   "url": "https://pytorch.org/blog/gemms-torchinductor-cutedsl-backend/"
+  },
+  {
+   "platform": "portable",
+   "source": "KernelBench (Stanford) \u2014 fused MLP / GEMM+activation reference",
+   "notes": "250 PyTorch workloads, 3 levels. Level 2 (operator-fusion, 100 tasks) includes Gemm+activation fusion patterns; Level 3 includes full transformer MLP blocks (e.g. 44_MiniGPTBlock, fused GEMM+GELU MLP). The PyTorch nn.Module is the correctness oracle, same pattern as reference.fused_mlp_ref.",
+   "url": "https://github.com/ScalingIntelligence/KernelBench"
+  }
+ ],
+ "perf_baselines": [
+  {
+   "hardware": "GB10",
+   "metric": "FP16 dense tensor-core GEMM TFLOPS (8192\u00b3 torch.mm)",
+   "value": "~91 TFLOPS measured (bf16 ~90.7) \u2014 \u224873% of the ~125 TFLOPS theoretical dense fp16 peak",
+   "source": "Direct measurement on this GB10 (sm_121, 48 SM): torch 2.12+cu130, 8192x8192x8192 mm = 12.07ms"
+  },
+  {
+   "hardware": "GB10",
+   "metric": "Achieved DRAM bandwidth (LPDDR5x, copy/triad)",
+   "value": "205-213 GB/s (clone 1GB fp32 r+w 205 GB/s; add-triad 213 GB/s) \u2014 \u224875-78% of 273 GB/s theoretical",
+   "source": "Direct measurement on this GB10"
+  },
+  {
+   "hardware": "GB10",
+   "metric": "SwiGLU fused_mlp PyTorch-eager TFLOPS, prefill (compute-bound)",
+   "value": "fp16: 75.7 TFLOPS @ Llama2-7B (M2048,d4096,dff11008); 74.2 @ Llama3-8B (dff14336); 72.1 @ Mistral M4096. bf16 ~71-74. \u224880% of achievable 91 TFLOPS GEMM peak",
+   "source": "Direct measurement on this GB10 (F.silu(x@wg.T)*(x@wu.T))@wd.T, 3 cuBLAS GEMMs + eager act"
+  },
+  {
+   "hardware": "GB10",
+   "metric": "SwiGLU fused_mlp latency/TFLOPS, decode M=1 (memory-bound)",
+   "value": "1.59ms, 0.2 TFLOPS @ Llama2-7B (reads 271MB fp16 weights / 205GB/s \u2248 1.32ms floor) \u2014 purely weight-streaming bound",
+   "source": "Direct measurement on this GB10"
+  },
+  {
+   "hardware": "GB10",
+   "metric": "Theoretical peak (vendor)",
+   "value": "1.0 PFLOP sparse FP4 (~500 TFLOPS dense FP4) \u2192 ~125 TFLOPS dense fp16/bf16 tensor; 273 GB/s; 48 SM / 6144 CUDA cores @ 2.42 GHz; 128GB LPDDR5x unified, 256-bit @ 8533 MT/s",
+   "source": "NVIDIA DGX Spark / GB10 specs (nvidia.com, Kubesimplify deviceQuery breakdown)"
+  },
+  {
+   "hardware": "A100",
+   "metric": "Fused SwiGLU (silu(gate)*up) Triton, fp16, Llama-7B shapes",
+   "value": "0.11ms, 1223 GB/s (79% of 1555 GB/s peak), 1.6x vs PyTorch (PyTorch 0.18ms). RMSNorm hits 88% peak; SwiGLU lower because matmuls dominate",
+   "source": "bassrehab/triton-kernels (A100-SXM4-40GB); Subhadip Mitra blog"
+  },
+  {
+   "hardware": "A100",
+   "metric": "Liger-Kernel SwiGLU/GeGLU (act+mul fused, training)",
+   "value": "Speed parity with PyTorch baseline, ~1.6x peak-memory reduction at seq=16384 (recompute act in bwd). Full Liger stack: ~20% throughput, ~60% memory reduction end-to-end; Llama3-8B +42.8% throughput / -54.8% mem @ bs64",
+   "source": "Liger-Kernel paper arXiv:2410.10989 (A100 80GB, batch=4, hidden=2048, variable seq)"
+  },
+  {
+   "hardware": "A100",
+   "metric": "FP16 tensor-core peak (reference for % calc)",
+   "value": "312 TFLOPS dense fp16 peak; 1555 GB/s HBM2e",
+   "source": "NVIDIA A100 datasheet"
+  },
+  {
+   "hardware": "H100",
+   "metric": "cuBLAS fp16/fp8 GEMM vs A100",
+   "value": "Up to 3x faster fp16 GEMM and 4.8x faster fp8 GEMM than A100 for compute-bound GEMMs; H100 SXM fp16 tensor peak 989 TFLOPS (no sparsity), ~3.35 TB/s HBM3. Large GEMMs reach high % of peak (compute-bound)",
+   "source": "NVIDIA cuBLAS 12.0 blog; jarvislabs H100 FLOPS"
+  },
+  {
+   "hardware": "GB200",
+   "metric": "Transformer Engine fused SwiGLU GEMM (Blackwell)",
+   "value": "Up to 1.3x forward / 2.1x backward vs unfused TE; end-to-end +8% DeepSeek-V3, +93% GPT-OSS",
+   "source": "NVIDIA 'Boosting MoE Training Throughput with Advanced Fusion Kernels' blog"
+  },
+  {
+   "hardware": "MI300X",
+   "metric": "bf16/fp16 GEMM achievable TFLOPS (relevant to fused gate/up/down)",
+   "value": "Peak theoretical 1307 TFLOPS fp16/bf16; achievable ~890 TFLOPS bf16 GEMM (range 573-1228 depending on shape, ~80-85% sw efficiency at best, avg ~45% of peak across shapes). GEAK auto-tuned SwiGLU 1.68x over baseline",
+   "source": "AMD MI300X datasheet; ScalarLM bf16 GEMM blog; Nscale GEMM-tuning; ROCm GEAK-HIP blog"
+  },
+  {
+   "hardware": "CPU",
+   "metric": "oneDNN/Inductor SwiGLU fusion",
+   "value": "Inductor pattern-matched silu+mul fusion ~8% throughput improvement on the memory-bound subgraph; oneDNN keeps up/gate matmul outputs in f32 for accuracy. (No absolute GFLOPS published; bound by AVX-512/AMX GEMM + memory)",
+   "source": "PyTorch Inductor docs / vLLM torch.compile blog; oneDNN Gated-MLP guide"
+  },
+  {
+   "hardware": "RTX 4070",
+   "metric": "fattorib fused SwiGLU (fwd+bwd) bf16 vs fp16",
+   "value": "Benchmarked batch=4 seq=2048 d_ff=3\u00d7d_model; fp16-accumulate variant faster on consumer GPU (charts only, no absolute number published)",
+   "source": "github.com/fattorib/fusedswiglu"
+  }
+ ],
+ "correctness": {
+  "dtype_tolerances": "Harness (autokernel bench.py) for fused_mlp: fp16 atol=1e-2 rtol=1e-2; bf16 atol=2e-2 rtol=2e-2; fp32 atol=1e-4 rtol=1e-4 \u2014 these are appropriately LOOSE because fused_mlp chains 3 GEMMs + activation (error accumulates over K and across 3 matmuls). Liger-Kernel CI (exact kernels): fp32 atol=1e-7 rtol=1e-5; bf16 atol=1e-3 rtol=1e-2 (and notes tolerances often need relaxation by 1-2 orders of magnitude even for 'exact' kernels \u2014 use convergence tests when loose). torch.testing.assert_close defaults: fp16 rtol=1e-3 atol=1e-5; bf16 rtol=1.6e-2 atol=1e-5; fp32 rtol=1.3e-6 atol=1e-5. Practical rule for a 3-GEMM SwiGLU: bf16 needs ~2e-2 rel, fp16 ~1e-2, because a single d_ff=11008-length dot product in bf16 (8-bit mantissa) already has O(sqrt(K)\u00b72^-8) \u2248 4e-1 worst-case unless fp32-accumulated. Comparison formula: |actual-expected| <= atol + rtol\u00b7|expected|.",
+  "numerical_stability": "(1) fp32 accumulation is MANDATORY: GEMM K-reduction (tl.dot / tensor-core MMA / cuBLAS) must accumulate in fp32 even for fp16/bf16 inputs \u2014 bf16's 8-bit mantissa loses ~3 decimal digits per add otherwise. (2) Compute the SiLU/GELU activation in fp32 on the fp32 accumulator BEFORE casting the hidden result to fp16/bf16 (oneDNN explicitly keeps up&gate matmul outputs in f32; cuDNN/CUTLASS apply swish on the fp32 accumulator in-epilogue). (3) SiLU is numerically benign (bounded below by ~-0.278, smooth) \u2014 main risk is sigmoid overflow for very negative z: use the stable form z/(1+exp(-z)) and rely on exp/sigmoid saturating to 0 (avoid exp(+|z|)). For GELU-tanh, the cubic z+0.044715\u00b7z\u00b3 can overflow fp16 for |z|>~20 \u2192 compute in fp32. (4) The down-projection accumulates over d_ff (11008-14336) \u2014 largest K reduction, most error-prone; fp32 accumulate is essential. (5) No softmax/online-rescaling needed here (that's attention), but the same fp32-accumulate + cast-late discipline applies. Welford/log-sum-exp are NOT used in SwiGLU (relevant to norm/softmax kernels).",
+  "edge_cases": [
+   "Non-power-of-2 / non-tile-multiple d_ff and d_model (e.g. LLaMA d_ff=11008 = 86\u00d7128, but 14336, 13824, 5120 vary) \u2014 kernel must mask the partial K/N tiles or it reads OOB / contaminates the dot product. Liger explicitly tests irregular shapes.",
+   "cuDNN/CUTLASS gated-GEMM requires N divisible by 64 (gate/up packed as consecutive 32-col blocks); a SwiGLU GEMM that packs [gate|up] must handle d_ff not divisible by the pack grain.",
+   "M=1 (decode/autoregressive): GEMM degenerates to GEMV, becomes 100% memory-bandwidth-bound on weight streaming \u2014 a tiling tuned for prefill (large BLOCK_M) wastes the launch; needs split-K or GEMV path. Measured on GB10: 0.2 TFLOPS, 1.6ms.",
+   "bf16/fp16 WITHOUT fp32 accumulation: silently passes small shapes, fails large d_ff \u2014 the classic naive-kernel trap; error grows ~sqrt(K).",
+   "Gate/up branch swap: applying SiLU to the up branch instead of gate (or wrong half of a packed [gate|up] tensor) \u2014 passes shape checks, wrong values. Must match reference branch assignment.",
+   "Activation overflow: GELU-tanh cubic term and any exp() must be evaluated in fp32; computing sigmoid/exp in fp16 overflows for |z|>~11 (fp16 max ~65504, e^{11}\u22486e4).",
+   "Near-zero cancellation / tiny inputs: with bench weights scaled \u00d70.02 the activations are near 0 where silu(z)\u2248z/2 and relative error is fine, but a kernel using fast-but-imprecise __expf/rsqrt approximations can exceed rtol on small magnitudes.",
+   "Non-contiguous / transposed weights: W_gate,W_up stored [d_ff,d_model] accessed as transpose for x@W^T; strides must be passed correctly (the autokernel Triton kernel passes w.stride(1),w.stride(0)). Liger notes Triton operates on physical memory so non-contiguous tensors break silently.",
+   "Large tensors: program_id overflow / int32 offset overflow for very large M*d_ff \u2014 use int64 offsets when M*N exceeds 2^31."
+  ]
+ },
+ "optimization_knobs": [
+  "GEMM tiling: BLOCK_M/BLOCK_N/BLOCK_K with fp32 accumulator. Triton sweet spots for these shapes: BLOCK_M=128, BLOCK_N=128-256, BLOCK_K=32-64, num_warps=4-8, num_stages=3-4. cuDNN SM100 default (TILE_M,TILE_N)=(128,128), TILE_M\u2208{128,256}. The autokernel default 64/64/32 is too small for the gate/up GEMM \u2014 undersized for 91-TFLOPS-class tensor cores.",
+  "Tensor/matrix cores: use tl.dot (Triton) / wmma/mma (CUDA) / WMMA-MFMA (AMD CDNA3 V_MFMA) / DPAS (Intel Xe) / 5th-gen tensor cores + TMEM (Blackwell SM100/sm_121). fp16/bf16 inputs, fp32 accumulate. On GB10 this is the path to ~91 TFLOPS.",
+  "Gate+up GEMM fusion: compute gate and up from the SAME L2-cached x tile (x reused across both weight GEMMs) \u2014 eliminates ~35% of global memory traffic; apply SiLU in-register/in-epilogue on the fp32 accumulator and multiply before writing hidden (saves materializing gate & up to HBM: 6\u00b7B\u00b7N\u00b7d \u2192 4\u00b7B\u00b7N\u00b7d bytes, ~1.5GB/fwd-pass saved for Llama-3-8B).",
+  "Activation in epilogue: fuse SiLU/GELU + elementwise multiply into the GEMM epilogue (CUTLASS EVT / cuBLASLt SWISH epilogue / hipBLASLt HIPBLASLT_EPILOGUE_SWISH_EXT / Triton epilogue) so the hidden tensor is never written then re-read.",
+  "Weight interleaving for single-pass SwiGLU: swizzle [gate|up] (or [up|gate]) into interleaved 32/64-col blocks so one epilogue tile sees both paths (cuDNN/TE Blackwell). Requires N (=2\u00b7d_ff) divisible by 64.",
+  "Down-proj fusion vs split: the down GEMM is a separate matmul (different shape); fusing it fully (3-GEMM single kernel) only helps tiny M \u2014 for prefill keep it a tuned standalone GEMM. For decode (M=1) use GEMV / split-K to expose parallelism across the 48 SMs.",
+  "L2 / GROUP_M swizzling: reorder CTA scheduling (Triton GROUP_SIZE_M, CUTLASS raster order) to maximize L2 reuse of x and weights \u2014 important on GB10 where DRAM is only 273 GB/s so L2 hit rate dominates prefill.",
+  "Vectorization: 128-bit loads (float4/half8, ld.global.v4) for x and weights; on GB10/Blackwell use cp.async / TMA bulk async copy (Hopper+/Blackwell) to overlap DRAM\u2192SMEM with MMA. AMD: ds_read_b128, buffer_load. Intel: SLM + 2D block loads.",
+  "Occupancy vs register pressure: keeping gate+up fp32 accumulators (2\u00d7BLOCK_M\u00d7BLOCK_N) doubles register/SMEM pressure vs single GEMM \u2014 balance BLOCK_N down or use SMEM staging; autotune num_stages to hide DRAM latency without spilling.",
+  "Memory-bound regime (decode, M small): the kernel is weight-streaming bound (273 GB/s ceiling). Knobs: quantize weights (NVFP4/MXFP8 \u2192 ~3.5\u00d7 less bytes, the GB10 design point), keep weights resident, fuse to read each weight byte once. Compute-bound regime (prefill, M\u2265512): maximize tensor-core utilization, autotune tiles.",
+  "Quantization fusion (advanced): fuse FP8(MXFP8)/FP4(NVFP4) dequant or output-quant into the epilogue (TE/vLLM persistent_masked_m_silu_mul_quant, hipBLASLt fp8 SWISH). On GB10 NVFP4 is the intended path for large models.",
+  "Per-platform accumulation: ensure tl.dot uses fp32 acc (allow_tf32 only for fp32 inputs); on AMD set CK/hipBLASLt to fp32 accumulate; oneDNN must keep up&gate outputs f32 then TypeCast before down GEMM."
+ ],
+ "canonical_shapes": [
+  "Llama2-7B / Mistral-7B: d_model=4096, d_ff=11008 (Llama2) or 14336 (Llama3-8B/Mistral); M=batch*seq, prefill M=2048 or 4096, decode M=1",
+  "Llama2-13B: d_model=5120, d_ff=13824",
+  "Llama2-70B / Llama3-70B: d_model=8192, d_ff=28672",
+  "Liger-Kernel benchmark: batch=4, hidden(d_model)=2048, d_ff varies, VARIABLE sequence length {2048,4096,8192,16384} (A100 80GB)",
+  "bassrehab/Subhadip-Mitra Triton bench: Llama-7B (d_model=4096, d_ff=11008, seq=2048), fp16, A100",
+  "fattorib fusedswiglu: batch=4, seq=2048, d_ff = 3\u00d7d_model (consumer GPU / RTX 4070)",
+  "autokernel bench.py gen_fused_mlp_inputs: size{batch=M, dim=d_model=K, hidden=d_ff=N}; weights scaled \u00d70.02; x~N(0,1); a small default like batch=512,dim=768,hidden=2048 plus Llama-7B-scale",
+  "Small/GPT2-ish (compact Llama in repo): d_model=768, d_ff=2048, M=512",
+  "Edge/irregular (correctness): non-power-of-2 d_ff (11008, 14336, 13824), M=1 (decode), tiny M (1-8) to stress GEMV/masking paths"
+ ],
+ "gb10_target": "Measured on THIS GB10 (sm_121, 48 SM, torch 2.12+cu130): achievable fp16/bf16 dense tensor GEMM peak \u2248 91 TFLOPS (8192\u00b3), and achievable DRAM bandwidth \u2248 205-213 GB/s (75-78% of 273 GB/s theoretical). The often-quoted 125 TFLOPS is the theoretical dense-fp16 peak (1 PFLOP sparse FP4 / 8); real cuBLAS GEMM sustains ~73% of that. (The '11-12 TFLOPS' figure circulating online is the FP32 CUDA-core, non-tensor path \u2014 ignore it for fp16/bf16.)\n\nTWO REGIMES:\n\u2022 PREFILL / compute-bound (M \u2265 ~512, e.g. M=2048-4096): the realistic target is ~75-85 TFLOPS for a well-fused SwiGLU. PyTorch eager (3 separate cuBLAS GEMMs + eager activation) already measured 72-76 TFLOPS here on this GB10 (75.7 @ Llama2-7B, 74.2 @ Llama3-8B). A good generated kernel should MATCH or slightly beat this by fusing the gate+up GEMM (shared x tile, -35% traffic) and the silu*mul epilogue (avoid writing/reading the d_ff-wide hidden tensor); upside is modest (~1.1-1.3\u00d7, \u224880-90 TFLOPS) because the 3 matmuls dominate and are already near the 91 TFLOPS GEMM ceiling \u2014 this matches the A100 literature finding of only ~1.6\u00d7 from fusion since \"the matmuls dominate.\" Approaching 91 TFLOPS (the GEMM roofline) is the ceiling; >90 TFLOPS is not achievable without quantization.\n\n\u2022 DECODE / memory-bound (M=1, GEMV): purely weight-streaming bound \u2014 must read all 3 weight matrices (\u2248271 MB fp16 for Llama2-7B) once per token. Floor = 271MB / 205GB/s \u2248 1.32 ms; measured 1.59 ms (\u22480.2 TFLOPS, \u2248170 GB/s effective). Target for a generated kernel: \u22481.3-1.5 ms i.e. \u2265130-200 GB/s effective weight bandwidth, with the ONLY large win being weight quantization (NVFP4/MXFP8 \u2192 ~3.5\u00d7 fewer bytes \u2192 ~0.4-0.5 ms), which is exactly the GB10 design point.\n\nBottom line for the harness: on GB10, a correct fused_mlp kernel is \"good\" if prefill \u2265 ~72 TFLOPS (PyTorch-eager parity) and \"excellent\" at ~80-90 TFLOPS (near GEMM roofline); decode is judged on achieved bandwidth (\u2265~170 GB/s effective, near the 205 GB/s copy ceiling) rather than FLOPS. fp32 accumulation is required to pass the fp16 atol/rtol=1e-2 (bf16 2e-2) tolerances across the d_ff=11008-14336 reductions.",
+ "sources": [
+  "https://github.com/linkedin/Liger-Kernel \u2014 Liger-Kernel repo (canonical Triton SwiGLU/GeGLU, in-place fused act+mul, bwd recompute)",
+  "https://arxiv.org/pdf/2410.10989 \u2014 Liger Kernel: Efficient Triton Kernels for LLM Training (math, A100 benchmarks, tolerances fp32 1e-7/1e-5, bf16 1e-3/1e-2, batch=4 hidden=2048 variable seq, ~1.6\u00d7 mem, 20%/60% e2e)",
+  "https://docs.nvidia.com/deeplearning/cudnn/frontend/latest/fe-oss-apis/gemm_fusions/gemm_swiglu.html \u2014 cuDNN GEMM+SwiGLU SM100 (gate/up 32-col interleave, N%64, fp32 acc, tiling)",
+  "https://github.com/NVIDIA/cutlass \u2014 CUTLASS gated activations / EVT / GemmUniversalGated (Blackwell TMEM)",
+  "https://developer.nvidia.com/blog/boosting-moe-training-throughput-with-advanced-fusion-kernels \u2014 Transformer Engine fused SwiGLU on GB200 (1.3\u00d7 fwd / 2.1\u00d7 bwd, weight swizzle)",
+  "https://developer.nvidia.com/blog/new-cublas-12-0-features-and-matrix-multiplication-performance-on-nvidia-hopper-gpus/ \u2014 cuBLAS 12.0 H100 (3\u00d7 fp16, 4.8\u00d7 fp8 vs A100)",
+  "https://docs.vllm.ai/en/latest/api/vllm/model_executor/layers/activation.html \u2014 vLLM silu_and_mul / SwiGLU (x[:d]*silu(x[d:]), two-kernel design)",
+  "https://github.com/Dao-AILab/flash-attention/blob/main/flash_attn/ops/fused_dense.py \u2014 FlashAttention GatedMlp / FusedMLP / FusedDenseSqreluDense (silu/gelu/sqrelu, cuBLASLt epilogue)",
+  "https://triton-lang.org/main/getting-started/tutorials/03-matrix-multiplication.html \u2014 Triton matmul+leaky_relu tutorial (autotune, fp32 acc, GROUP_M swizzle, epilogue)",
+  "https://github.com/bassrehab/triton-kernels \u2014 Triton SwiGLU + roofline (A100: 0.11ms, 1223 GB/s, 79% peak, 1.6\u00d7)",
+  "https://subhadipmitra.com/blog/2025/triton-kernels-llm-inference/ \u2014 From 11% to 88% Peak Bandwidth (A100 SwiGLU 1.6\u00d7, RMSNorm 88%)",
+  "https://bit-ml.github.io/blog/post/fused-swiglu-kernel/ \u2014 Bitdefender 'Towards Fused Kernels for Gated MLP' (memory-traffic reduction, fusion math)",
+  "https://github.com/fattorib/fusedswiglu \u2014 fattorib fused SwiGLU Triton (bf16+fp32acc / fp16 fastaccum, RTX4070 bench)",
+  "https://rocm.docs.amd.com/projects/hipBLASLt/en/latest/what-is-hipBLASLt.html \u2014 hipBLASLt SWISH/SiLU epilogue (ROCm 7.0 HIPBLASLT_EPILOGUE_SWISH_EXT)",
+  "https://github.com/ROCm/composable_kernel \u2014 AMD Composable Kernel GEMM+activation / grouped GEMM",
+  "https://rocm.blogs.amd.com/software-tools-optimization/geak-hip-optimizations/README.html \u2014 GEAK-HIP SwiGLU MI300X 1.68\u00d7 auto-opt",
+  "https://www.scalarlm.com/blog/scalarlm-benchmarking-mi300x-bf16-gemm/ \u2014 MI300X bf16 GEMM achievable ~890 TFLOPS (573-1228 range)",
+  "https://rocm.blogs.amd.com/software-tools-optimization/Understanding_Peak_and_Max-Achievable_FLOPS/README.html \u2014 AMD peak vs max-achievable vs delivered FLOPs",
+  "https://uxlfoundation.github.io/oneDNN/dev_guide_graph_gated_mlp.html \u2014 oneDNN Gated-MLP (SwiGLU) pattern, f32 intermediate requirement, Swish=Sigmoid\u00b7Multiply",
+  "https://github.com/intel/xetla \u2014 Intel XeTLA GEMM templates (SYCL/ESIMD, fusion policies)",
+  "https://github.com/vllm-project/vllm-xpu-kernels \u2014 vLLM Intel XPU silu_and_mul / SwigluOAI",
+  "https://pytorch.org/blog/gemms-torchinductor-cutedsl-backend/ \u2014 TorchInductor GEMM/epilogue fusion (CuteDSL backend)",
+  "https://docs.pytorch.org/docs/stable/testing.html \u2014 torch.testing.assert_close default tolerances (fp16 1e-3/1e-5, bf16 1.6e-2/1e-5, fp32 1.3e-6/1e-5)",
+  "https://github.com/ScalingIntelligence/KernelBench \u2014 KernelBench (250 PyTorch workloads, L2 fusion, L3 MLP blocks)",
+  "https://www.nvidia.com/en-us/products/workstations/dgx-spark/ \u2014 DGX Spark / GB10 official specs (1 PFLOP FP4, 128GB LPDDR5x, 5th-gen tensor cores)",
+  "https://blog.kubesimplify.com/day-3-the-dgx-spark-unpacked-gb10-unified-memory-sm-121-and-the-one-reason-this-hardware-exists \u2014 GB10 deviceQuery (48 SM, 6144 cores, 273 GB/s = 256-bit\u00d78533MT/s, sm_121)",
+  "https://intuitionlabs.ai/articles/nvidia-dgx-spark-review \u2014 DGX Spark review (LLM token/s, FP4 dense ~500 TFLOPS, bandwidth-limited decode)",
+  "DIRECT MEASUREMENT on this GB10 (torch 2.12+cu130, sm_121, 48 SM): fp16 GEMM 8192\u00b3 = 91.1 TFLOPS, bf16 = 90.7; copy BW 205 GB/s, triad 213 GB/s; SwiGLU prefill 72-76 TFLOPS, decode M=1 = 0.2 TFLOPS/1.59ms"
+ ]
+}

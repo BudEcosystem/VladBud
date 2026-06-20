@@ -1,0 +1,185 @@
+{
+ "kernel_type": "rotary_embedding",
+ "math": "ROTARY POSITION EMBEDDING (RoPE), Su et al. RoFormer (arXiv:2104.09864). RoPE encodes absolute position via a per-pair 2D rotation that yields relative-position dependence in QK^T.\n\nFREQUENCIES (the \"inverse frequencies\"): for head_dim d and pair index j in [0, d/2):\n  theta_j = base^(-2j/d),  base = 10000 (Llama-1/2). Newer models change base: Llama-3 base=500000, long-context variants up to 1e6+; partial/NTK/YaRN scaling rescale theta_j.\nAt sequence position m:  angle_{m,j} = m * theta_j ;  cos_{m,j}=cos(angle), sin_{m,j}=sin(angle).\n\nTHE 2x2 ROTATION applied to each dimension pair (the only math a correct kernel must reproduce):\n  [ x'_a ]   [ cos -sin ] [ x_a ]\n  [ x'_b ] = [ sin  cos ] [ x_b ]\n  => x'_a = x_a*cos - x_b*sin ;  x'_b = x_a*sin + x_b*cos.\n\nTWO PAIRING CONVENTIONS (NOT numerically interchangeable for the same raw input \u2014 this is the #1 correctness trap):\n1) INTERLEAVED / GPT-J / \"complex\" (THIS CORPUS'S reference semantics, and Meta-Llama's official llama/model.py via view_as_complex(reshape(...,-1,2))): pair = consecutive (x[2j], x[2j+1]). cos/sin caches have shape [..., d/2]. The local oracle reference.py::rotary_embedding_ref does exactly:\n   x1=x[...,::2]; x2=x[...,1::2]; rx1=x1*cos-x2*sin; rx2=x1*sin+x2*cos; out=stack([rx1,rx2],-1).flatten(-2).\n2) HALF-SPLIT / GPT-NeoX / \"rotate_half\" (HuggingFace transformers default apply_rotary_pos_emb, vLLM is_neox_style=True, cuDNN, TransformerEngine, Liger-Kernel): pair = (x[j], x[j+d/2]); rotate_half(x)=cat(-x[d/2:], x[:d/2]); out = x*cos + rotate_half(x)*sin. Here HF cos/sin are FULL head_dim (each half duplicated, [..., d]), not [..., d/2].\nBoth compute IDENTICAL attention scores ONLY IF Q and K weight columns are permuted consistently; for a bare elementwise RoPE op on arbitrary x they give DIFFERENT outputs. The local corpus = INTERLEAVED with half-dim cos/sin.\n\nLOCAL OP CONTRACT (kernels/rotary_embedding.py, bench.py): inputs x:[B,H,N,D] (D even), cos:[N,D/2], sin:[N,D/2] (note: in the harness cos/sin are random tensors, NOT cos/sin of a real angle \u2014 so a correct kernel must NOT recompute angles internally; it must consume the provided cos/sin). Output:[B,H,N,D]. \"Fused with QK projection\" variant (Liger/TE/cuDNN): apply RoPE to Q and K immediately after the q_proj/k_proj GEMM (or inside the attention prologue) to avoid a separate global-memory round-trip; cuDNN exposes a first-class ROPE_FWD/BWD backend op that the SDPA fusion engine pattern-matches as RoPE(Q)+RoPE(K)+SDPA.\n\nPARTIAL ROTARY (GPT-NeoX/Phi/cuDNN): only the first rotary_dim<=D dims are rotated; the remaining \"NoPE\" passthrough dims are copied (cuDNN: y_nope = alpha*x_nope).",
+ "reference_impls": [
+  {
+   "platform": "portable",
+   "source": "KernelBench / local autokernel oracle (reference.py)",
+   "notes": "INTERLEAVED convention. reference.rotary_embedding_ref: x1=x[...,::2]; x2=x[...,1::2]; out=stack([x1*cos-x2*sin, x1*sin+x2*cos],-1).flatten(-2). Local Triton starter kernels/rotary_embedding.py: one program per flattened row, BLOCK_SIZE=next_pow2(D/2), loads even/odd via stride-2 gather, fp32 accumulate then store interleaved. CUDA starter kernels/cuda/rotary_embedding.py: grid-stride loop over B*H*N*(D/2), half2-ish read-modify-write, __sincosf for an on-the-fly freq table (separate from the harness path).",
+   "url": "file:///home/bud/ditto/KernelBud/autokernel/reference.py"
+  },
+  {
+   "platform": "nvidia",
+   "source": "FlashAttention (Dao-AILab) flash_attn/layers/rotary.py + ops/triton/rotary.py",
+   "notes": "apply_rotary_emb(x,cos,sin,interleaved=False,inplace=False,seqlen_offsets,cu_seqlens,...). x'=x*cos+rotate_half(x)*sin. interleaved=False => GPT-NeoX (chunk(2); cat(-x2,x1)); interleaved=True => GPT-J even/odd (x[...,::2],x[...,1::2]). Backed by a Triton kernel 'apply_rotary'; supports variable-length (cu_seqlens), seqlen offsets for decoding, and in-place. Has fwd+bwd.",
+   "url": "https://github.com/Dao-AILab/flash-attention/blob/main/flash_attn/layers/rotary.py"
+  },
+  {
+   "platform": "nvidia",
+   "source": "Liger-Kernel (LinkedIn) src/liger_kernel/ops/rope.py",
+   "notes": "Single fused Triton kernel rotates BOTH Q and K in one launch (fwd+bwd). Uses HuggingFace rotate_half (GPT-NeoX) layout; cos/sin full-dim. Designed for training: computes gradients without materializing intermediates -> ~3x lower memory.",
+   "url": "https://github.com/linkedin/Liger-Kernel/blob/main/src/liger_kernel/ops/rope.py"
+  },
+  {
+   "platform": "nvidia",
+   "source": "vLLM csrc/pos_encoding_kernels.cu (RotaryEmbedding.forward_cuda)",
+   "notes": "CUDA kernel rotary_embedding_kernel templated on IS_NEOX. apply_token_rotary_embedding handles neox (pair x[i], x[i+rot/2]) vs gpt-j interleaved (pair x[2i],x[2i+1]). grid = num_tokens, block = min(num_heads*rot_dim/2, 512). cos_sin_cache is precomputed [max_pos, rot_dim] indexed by position; query/key rotated IN-PLACE. forward_native (PyTorch) and a FlashInfer path also exist.",
+   "url": "https://github.com/vllm-project/vllm/blob/main/csrc/pos_encoding_kernels.cu"
+  },
+  {
+   "platform": "nvidia",
+   "source": "cuDNN >= 9.24 RoPE backend op (CUDNN_BACKEND_OPERATION_ROPE_FWD/BWD_DESCRIPTOR)",
+   "notes": "First-class graph op (NOT an SDPA attribute). Split/GPT-NeoX (halved) rotation with passthrough NoPE segment: y_lo=a*(x_lo*cos - x_hi*sin); y_hi=a*(x_hi*cos + x_lo*sin); y_nope=a*x_nope. Data f16/bf16, freq angles f32, layout BHSD, head_dim even, rope_dim<=D even, SM80+. sincosf computed once per position into shared memory, amortized across heads. SDPA fusion engine pattern-matches RoPE(Q)+RoPE(K)+SDPA into one execution unit.",
+   "url": "https://docs.nvidia.com/deeplearning/cudnn/v1.24.0/operations/RoPE.html"
+  },
+  {
+   "platform": "nvidia",
+   "source": "NVIDIA TransformerEngine fused_rope (te.attention apply_rotary_pos_emb, csrc fused_rope.h)",
+   "notes": "CUDA fused RoPE fwd+bwd; computes in FLOAT32 INTERNALLY for numerical accuracy (inv_freq fp32). Replaces the unfused PyTorch path (t*cos + rotate_half(t)*sin) which spawns many small kernels and was shown to hurt training throughput (issue #552, GPT 24L/2048-hidden/16-head/2048-seq on H800). Supports start_positions/offset for inference, context-parallel.",
+   "url": "https://github.com/NVIDIA/TransformerEngine/blob/main/tests/pytorch/test_fused_rope.py"
+  },
+  {
+   "platform": "nvidia",
+   "source": "FlashInfer apply_rope / rope kernels",
+   "notes": "LLM-serving kernel lib; in-place rotary on q,k with cos_sin_cache, supports both styles and position offsets; integrated as a vLLM custom-op (_flashinfer_rotary_embedding).",
+   "url": "https://github.com/flashinfer-ai/flashinfer"
+  },
+  {
+   "platform": "nvidia",
+   "source": "HuggingFace transformers modeling_llama.apply_rotary_pos_emb (eager reference, torch.compile/Inductor fuses it)",
+   "notes": "DEFAULT GPT-NeoX: q_embed=q*cos+rotate_half(q)*sin; rotate_half=cat(-x[...,d/2:],x[...,:d/2]); cos/sin full head_dim, broadcast via unsqueeze_dim=1 ([B,H,N,D]) or 2 ([B,N,H,D]). This is the de-facto semantic most LLMs ship; differs from Meta-Llama's own interleaved code.",
+   "url": "https://github.com/huggingface/transformers/blob/main/src/transformers/models/llama/modeling_llama.py"
+  },
+  {
+   "platform": "cpu",
+   "source": "TorchTune / Meta-Llama llama/model.py (CPU+GPU portable reference)",
+   "notes": "INTERLEAVED/complex: precompute_freqs_cis (freqs=1/theta^(arange(0,d,2)/d), theta=10000, torch.polar->complex64); apply_rotary_emb: view_as_complex(x.reshape(...,-1,2)) * freqs_cis -> view_as_real -> flatten. TorchTune RotaryPositionalEmbeddings caches to max_seq_len=4096, base=10000; cites this file as its correctness oracle.",
+   "url": "https://github.com/meta-llama/llama/blob/main/llama/model.py"
+  },
+  {
+   "platform": "cpu",
+   "source": "torch.compile / TorchInductor (CPU + CUDA)",
+   "notes": "For the eager HF formula, Inductor fuses the elementwise mul/add + rotate_half gather into 1-2 vectorized kernels (AVX-512 on CPU), removing the kernel-launch overhead of the ~6-op unfused path. Recommended portable baseline when no hand kernel exists.",
+   "url": "https://pytorch.org/docs/stable/torch.compiler.html"
+  },
+  {
+   "platform": "amd",
+   "source": "AOTriton + ROCm Composable Kernel (CK) / Triton on MI300X",
+   "notes": "No standalone vendor RoPE kernel is canonical on AMD; RoPE is provided either by the same FlashAttention/Liger Triton kernels (run unmodified on ROCm via AOTriton \u2014 Liger ported to MI300X) or fused into CK/AOTriton flash-attention prologue. embeddedllm documents Liger (incl. RoPE) running on AMD with portability via Triton.",
+   "url": "https://embeddedllm.com/blog/cuda-to-rocm-portability-case-study-liger-kernel"
+  },
+  {
+   "platform": "intel",
+   "source": "Intel oneDNN / IPEX + Triton-XPU",
+   "notes": "oneDNN exposes RoPE via fused SDPA/graph and an IPEX rotary op; on Intel GPU (XPU) the Triton kernels (FlashAttention/Liger) run through Intel's Triton backend. XeTLA provides the attention building blocks RoPE is fused into. No public XeTLA-native standalone RoPE GB/s benchmark located.",
+   "url": "https://github.com/intel/intel-extension-for-pytorch"
+  }
+ ],
+ "perf_baselines": [
+  {
+   "hardware": "A100 80GB",
+   "metric": "speedup vs HuggingFace eager (fwd+bwd)",
+   "value": "~8x faster with ~3x lower peak memory at hidden_size=16384",
+   "source": "Liger-Kernel paper, arXiv:2410.10989 (sec. numerical experiments): 'approximately 8x speedup with approximately 3x lower memory consumption for a hidden size of 16384', single A100 80GB"
+  },
+  {
+   "hardware": "A100 80GB",
+   "metric": "RoPE microbench speedup",
+   "value": "up to ~7.5x faster (config-dependent), always >= baseline in time AND memory",
+   "source": "Liger-Kernel benchmark/ dir + paper; 4K hidden / 4K seq, small batch fwd+bwd"
+  },
+  {
+   "hardware": "H100 SXM",
+   "metric": "end-to-end VRAM eliminated by RoPE fusion (component share)",
+   "value": "~200 MB/step saved by RoPE alone (RoPE is a small VRAM contributor; FusedLinearCrossEntropy dominates). Whole Liger stack: Llama-3.1-8B 72GB->29GB (-60%), 3100->3800 tok/s (+22%)",
+   "source": "Spheron Liger benchmark writeup (H100 SXM, Llama-3.1-8B full fine-tune)"
+  },
+  {
+   "hardware": "H800 (8x)",
+   "metric": "qualitative throughput regression from unfused fp32 RoPE",
+   "value": "PyTorch eager apply_rotary_pos_emb (fp32 cos/sin path, ~6 small kernels) measurably reduced training throughput; casting cos/sin to t.dtype and/or using the fused TE kernel restored it",
+   "source": "NVIDIA/TransformerEngine issue #552 (GPT 24L, hidden 2048, 16 heads, seq 2048)"
+  },
+  {
+   "hardware": "MI300X / MI250",
+   "metric": "Triton agent-generated kernel speedup (suite-level, NOT RoPE-specific)",
+   "value": "2.59x mean speedup, 63.33% exec accuracy on ROCm Triton bench; RoPE itself is absent from GEAK/TritonBench suites",
+   "source": "GEAK arXiv:2507.23194 (context only \u2014 confirms no canonical AMD RoPE GB/s number is published)"
+  },
+  {
+   "hardware": "Tenstorrent Wormhole (non-GPU datapoint)",
+   "metric": "single-op RoPE latency",
+   "value": "~10.2 us for one RoPE op on a typical attention tile",
+   "source": "clehaxze.tw 'Building the RoPE operation for Tenstorrent' (2025-10) \u2014 order-of-magnitude reference for how cheap RoPE is"
+  },
+  {
+   "hardware": "H100 SXM (theoretical, derived)",
+   "metric": "memory-bound roofline",
+   "value": "RoPE moves ~2*B*H*N*D + N*D elements (read x + write out + cos/sin). For [B,H,N,D]=[2,32,1024,128] fp16 = ~33.8 MB; at 3.35 TB/s HBM3 peak the floor is ~10 us, so achievable ~12-14 us (~80-90% BW). It is purely DRAM-bandwidth-bound; FLOPs (6*B*H*N*D = ~50 MFLOP) are negligible (<1% of even fp16 tensor peak)",
+   "source": "Derived from local extract.py bytes_fn/flops_fn + H100 datasheet 3.35 TB/s; consistent with universal 'RoPE is memory-bandwidth-bound' findings"
+  },
+  {
+   "hardware": "DGX Spark GB10",
+   "metric": "system is bandwidth-bound (indirect)",
+   "value": "32B dense LLM decode hits the LPDDR5X 'bandwidth wall' at ~10.7 tok/s; memory bandwidth (not tensor cores) is the bottleneck for memory-bound ops",
+   "source": "ggml-org/llama.cpp Discussion #16578 + backend.ai GB10 analysis: 'on DGX Spark the bottleneck is getting data from memory to compute units, not tensor core throughput'"
+  }
+ ],
+ "perf_baselines_note": "RoPE is a memory-bandwidth-bound elementwise op; arithmetic intensity ~0.17 FLOP/byte (6 FLOP per 4 bytes read+written in fp16, plus cos/sin), far below the roofline ridge on every GPU. So the only meaningful perf metric is GB/s (% of peak DRAM BW), and the only real wins come from (a) FUSING it into the QK-projection or attention prologue to delete the standalone DRAM round-trip, and (b) avoiding fp32 cos/sin re-materialization. Vendor 'speedups' (Liger 8x, TE) are almost entirely launch-overhead + memory-traffic + autograd-intermediate elimination, not compute.",
+ "correctness": {
+  "dtype_tolerances": "Local corpus (bench.py 'tolerances' / extract.py): fp32 atol=rtol=1e-5; fp16 atol=rtol=1e-3; bf16 atol=rtol=2e-3 (bf16 looser due to 8-bit mantissa). These match common practice: torch.testing fp16 default atol=1e-5/rtol=1e-3, bf16 atol=1e-5/rtol=1.6e-2; TransformerEngine/FlashAttention RoPE tests typically use atol~1e-2..1e-3 for fp16/bf16 and ~1e-5 for fp32. Because RoPE is just 2 mul + 1 add per output (no reduction), errors do NOT accumulate, so tolerances can stay tight relative to reductions like softmax/RMSNorm.",
+  "numerical_stability": "(1) FP32 ACCUMULATION / FP32 TRIG: compute cos/sin and the rotation products in float32 even for fp16/bf16 I/O, then cast on store \u2014 NVIDIA TransformerEngine fused_rope computes internally in fp32, cuDNN computes sincosf in fp32; the local Triton + CUDA starters .to(tl.float32)/__half2float before multiplying. Doing the rotation natively in bf16 causes training instability (TE issue #1245, #552). (2) BUILD inv_freq IN FP32 (theta=base^(-2j/d) underflows/loses precision in fp16 for large d/base) and only cast the resulting cos/sin. (3) For very long context (large m), angle m*theta can be huge; reduce phase or keep positions/freqs in fp32 (some impls use fp64 for precompute) to avoid catastrophic cancellation in cos/sin. (4) No online-softmax/Welford/log-sum-exp needed here \u2014 RoPE has no reduction; those techniques belong to the attention/softmax it feeds, not to RoPE itself.",
+  "edge_cases": [
+   "NON-POWER-OF-2 sizes: seq_len=127/1023 (local edge_sizes) and head_dim=64/80/96/128. A row-per-program kernel with BLOCK=next_pow2(D/2) must MASK the tail (col<half_dim) or it reads/writes OOB \u2014 the local CHANGELOG records a real bug where cos/sin broadcast used integer division and truncated when n_rows wasn't a multiple of cos.shape[0]; fixed with ceil-div + slice.",
+   "WRONG PAIRING CONVENTION: applying GPT-NeoX rotate_half when the reference is interleaved (or vice-versa) passes shape checks but gives silently wrong numbers \u2014 the single biggest correctness trap (HF transformers issues #25199/#31859/#33826 are exactly this Meta-vs-HF mismatch).",
+   "cos/sin SHAPE & DTYPE: half-dim [N,D/2] (interleaved) vs full-dim [N,D] (HF neox); broadcasting cos/sin across B and H, and across the [H,N] vs [N,H] axis order (HF unsqueeze_dim=1 vs 2). Off-by-one here corrupts every head.",
+   "HARNESS-SPECIFIC: bench.py passes RANDOM cos/sin (not real angles, magnitudes ~N(0,1) so |out| can exceed |x|) \u2014 a kernel that recomputes its own angles from positions will FAIL correctness. Must consume the given cos/sin.",
+   "ODD head_dim: D must be even (asserted); rotary_dim<D partial-rotary must copy the NoPE passthrough tail unchanged.",
+   "IN-PLACE aliasing: vLLM/FlashInfer rotate q,k in place \u2014 reading x_a after writing x_a (interleaved) corrupts the pair if not staged in registers first.",
+   "fp16 OVERFLOW: with random cos/sin ~ O(1), x_a*cos - x_b*sin stays O(|x|); but real-cos/sin |.|<=1 keeps |out|<=sqrt(2)|x| \u2014 overflow is only a risk if inputs already near fp16 max (65504)."
+  ]
+ },
+ "optimization_knobs": [
+  "VECTORIZATION / WIDE LOADS: load 128-bit per thread (half2/float2/float4, uint4) so each thread handles 4-8 elements; the interleaved layout maps perfectly to half2 read-modify-write of (x[2i],x[2i+1]). Ensure 16-byte alignment of x rows (D multiple of 8 for fp16) or half the bandwidth is wasted.",
+  "FUSE INTO QK PROJECTION / ATTENTION PROLOGUE: the dominant optimization. Apply RoPE on Q,K right after the q_proj/k_proj GEMM epilogue or in the flash-attention Q/K load, eliminating one full HBM read+write of Q and K (cuDNN ROPE_FWD+SDPA pattern, FlashAttention apply_rotary_emb_qkv, Liger fused fwd+bwd). For decode, fuse into the paged-KV write.",
+  "FP32 MATH, NARROW I/O: keep cos/sin and products in fp32 registers, store bf16/fp16 \u2014 accuracy for free, no extra DRAM (TE, cuDNN).",
+  "CACHE / AMORTIZE cos-sin: precompute the [N,D/2] (or [max_pos,rot_dim]) cos_sin_cache once and reuse across B,H and across layers (vLLM cos_sin_cache, TorchTune init-time cache); load it once per position into shared memory and amortize across all heads (cuDNN). Avoid recomputing __sincosf per element.",
+  "TRITON KNOBS: 1 program per row (or per token x all heads); BLOCK_SIZE=next_pow2(D/2) (D/2 in {32,64} so BLOCK 32/64/128 \u2014 small, register-light); num_warps=2-4, num_stages=2-3 (this op is too cheap to need deep pipelining); use tl.load with mask for non-pow2 D; process Q and K in one kernel.",
+  "CUDA KNOBS: grid-stride loop over B*H*N*(D/2) pairs, blockDim 128-256; one thread per pair (or per half2); __ldg/__restrict for read-only cos/sin; clamp grid blocks (<=65535 legacy or use 2D grid). Coalesce by iterating the contiguous D axis fastest.",
+  "OCCUPANCY: trivially memory-bound, so maximize in-flight memory transactions \u2014 high block count, modest registers; do NOT use large blocks (512+) or many stages (register spill / smem overflow, per local anti-patterns).",
+  "LAYOUT: prefer contiguous [B,H,N,D] with D innermost so the rotated pair and cos/sin gather are coalesced; for [B,N,H,D] adjust the cos/sin broadcast axis (HF unsqueeze_dim).",
+  "AMD (MI300X): run the same Triton kernel via AOTriton; tune BLOCK to the 64-wide wavefront, prefer 256-thread workgroups, exploit the large LDS to stage the cos/sin cache; CK fuses RoPE into the attention prologue.",
+  "INTEL (XPU): Triton-XPU / oneDNN graph fusion into SDPA; sub-group (SIMD16/32) vectorized loads; on CPU let TorchInductor emit AVX-512 fused mul-add over the rotate_half gather.",
+  "NVFP4/FP8 (Blackwell/GB10): keep RoPE in bf16/fp16 around lower-precision GEMMs; do not quantize the rotation itself (precision-critical)."
+ ],
+ "canonical_shapes": [
+  "Local corpus test_sizes [B,H,N,D]: tiny [1,4,64,64], small [2,8,256,64], medium [2,16,512,64], large [2,32,1024,128], xlarge [2,32,2048,128], llm_7b [1,32,2048,128], llm_13b [1,40,2048,128]",
+  "Local edge_sizes (non-power-of-2): edge_127 [1,8,127,64], edge_1023 [1,8,1023,128]",
+  "Llama-2-7B / 13B / 70B head_dim=128, base=10000, max context 4096 (canonical large shape)",
+  "Llama-3-8B/70B head_dim=128, base=500000, context 8K (RoPE base 8192 region), Llama-3.1 context up to 131K",
+  "Qwen-1.5/2 head_dim=128, context 32K; GPT-NeoX-20B head_dim=96 with partial rotary_dim=24 (25%) \u2014 classic partial-rotary test",
+  "GPT-J-6B head_dim=256, rotary_dim=64 (interleaved, partial) \u2014 the canonical interleaved+partial case",
+  "Liger/Liger-paper RoPE microbench: hidden_size swept up to 16384, seq 4096, batch small, A100 80GB",
+  "FlashAttention rotary tests: seqlen in {512,1024,2048,4096,8192}, headdim {64,128,256}, interleaved in {True,False}, with seqlen_offsets for decode"
+ ],
+ "gb10_target": "RoPE on GB10 is 100% memory-bandwidth-bound (arithmetic intensity ~0.17 FLOP/byte; the 48 SM / ~125 TFLOP fp16 tensor cores are irrelevant \u2014 RoPE doesn't use tensor cores at all). Performance is governed solely by LPDDR5X bandwidth: datasheet 273 GB/s (Hot Chips cited ~300 GB/s), 128GB unified, sm_121.\n\nBYTES MOVED (local bytes_fn = (2*B*H*N*D + N*D)*dtype_bytes): for the 'large' shape [2,32,1024,128] fp16 = (2*8,388,608 + 131,072)*2 = ~33.8 MB; 'xlarge'/'llm_7b' [.,.,2048,128] fp16 ~ 67 MB.\n\nACHIEVABLE BANDWIDTH: no published GB10 STREAM/memcpy number exists, but LPDDR5X memory-bound streaming kernels on Blackwell realistically sustain ~75-85% of peak (lower than HBM's ~85-92% because of LPDDR burst/refresh overhead and CPU/GPU sharing the bus). Take ~80% of 273 = ~218 GB/s as the working estimate (range 205-235 GB/s).\n\nTHROUGHPUT/LATENCY ESTIMATE (standalone RoPE, fp16):\n - effective metric the harness reports = bytes_fn / time. Best-estimate sustained ~210-235 GB/s (~77-86% of 273).\n - large [2,32,1024,128]: 33.8MB / 218 GB/s \u2248 155 us (peak floor at 273 \u2248 124 us).\n - llm_7b [1,32,2048,128]: 33.8MB \u2248 155 us; xlarge [2,32,2048,128] 67.6MB \u2248 310 us.\n - bf16 same bytes; fp32 doubles bytes -> ~half the apparent shape-throughput but same GB/s.\n\nREASONING / KNOBS TO HIT IT: (1) the corpus reference is a standalone op, so the kernel is a pure copy-with-2-FMA \u2014 the target is simply 'memcpy bandwidth'. Use 128-bit vectorized half2/uint4 loads, fp32 math, mask non-pow2 tails. (2) Cache and reuse cos/sin so they stream once. (3) On a real model, FUSING RoPE into the QK-projection epilogue would roughly DOUBLE effective throughput (delete the Q/K read+write round-trip), the single biggest GB10 win. (4) Do NOT expect tensor-core or occupancy tricks to help \u2014 only bytes matter. Expectation for autokernel's generated kernel: land within ~85-95% of a tuned bandwidth kernel, i.e. ~190-230 GB/s on GB10; anything below ~150 GB/s indicates uncoalesced/misaligned access or an fp32 cos/sin re-materialization bug.\n\nCONFIDENCE: HIGH on the roofline characterization and byte counts (derived from the corpus's own formulas + datasheet); MEDIUM on the exact achievable-GB/s fraction (no GB10 STREAM number is publicly available as of June 2026, so 75-85% is extrapolated from LPDDR5X/Blackwell behavior).",
+ "sources": [
+  "RoFormer / RoPE original: Su et al., arXiv:2104.09864 (rotation matrix, theta_j=base^(-2j/d), base=10000)",
+  "FlashAttention rotary: https://github.com/Dao-AILab/flash-attention/blob/main/flash_attn/layers/rotary.py (apply_rotary_emb, interleaved flag, rotate_half, Triton apply_rotary)",
+  "Liger-Kernel paper: arXiv:2410.10989 + https://arxiv.org/html/2410.10989 (RoPE ~8x speedup, ~3x memory at hidden 16384, A100 80GB; fused Q&K single kernel)",
+  "Liger-Kernel repo/benchmark: https://github.com/linkedin/Liger-Kernel/tree/main/benchmark and ops/rope.py",
+  "Spheron Liger writeup (H100 numbers): https://www.spheron.network/blog/liger-kernel-llm-training-gpu-cloud/ (Llama-3.1-8B 72->29GB, 3100->3800 tok/s, RoPE ~200MB/step)",
+  "cuDNN RoPE backend op: https://docs.nvidia.com/deeplearning/cudnn/v1.24.0/operations/RoPE.html (split/NeoX, NoPE passthrough, f16/bf16 data + f32 freq, BHSD, SM80+, sincosf-in-smem)",
+  "NVIDIA TransformerEngine fused_rope: https://github.com/NVIDIA/TransformerEngine/blob/main/tests/pytorch/test_fused_rope.py ; docs fused_rope.h ; issue #552 (unfused fp32 RoPE hurts throughput, H800) ; issue #1245 (low-precision RoPE training instability)",
+  "vLLM RoPE: https://docs.vllm.ai/en/latest/api/vllm/model_executor/layers/rotary_embedding/ (is_neox_style, forward_cuda/native, common.ApplyRotaryEmb torch.cat vs torch.stack+flatten, FlashInfer custom-op) + csrc/pos_encoding_kernels.cu",
+  "HuggingFace transformers Llama RoPE (eager default, rotate_half/GPT-NeoX, unsqueeze_dim): https://github.com/huggingface/transformers/blob/main/src/transformers/models/llama/modeling_llama.py ; convention-mismatch issues #25199,#31859,#33826,#26948",
+  "Meta-Llama official (interleaved/complex, view_as_complex): https://github.com/meta-llama/llama/blob/main/llama/model.py ; TorchTune RotaryPositionalEmbeddings (base 10000, max_seq_len 4096): https://meta-pytorch.org/torchtune/0.1/generated/torchtune.modules.RotaryPositionalEmbeddings.html",
+  "labml RoPE annotated reference (GPT-NeoX neg_half, build_cache): https://nn.labml.ai/transformers/rope/index.html",
+  "FlashInfer kernel lib: https://github.com/flashinfer-ai/flashinfer",
+  "AMD ROCm: Liger->MI300X portability https://embeddedllm.com/blog/cuda-to-rocm-portability-case-study-liger-kernel ; Composable Kernel https://rocm.docs.amd.com/en/latest/how-to/rocm-for-ai/inference-optimization/optimizing-with-composable-kernel.html ; GEAK Triton-agent (MI300X/MI250, no RoPE in suite) arXiv:2507.23194",
+  "Intel: intel-extension-for-pytorch https://github.com/intel/intel-extension-for-pytorch (oneDNN/IPEX rotary, Triton-XPU)",
+  "GB10/DGX Spark specs: https://docs.nvidia.com/dgx/dgx-spark/hardware.html ; theregister GB10 (48 SM, 6144 cores, 273-301 GB/s, sm_121) https://www.theregister.com/2025/08/27/nvidia_blackwell_gb10/ ; chiplog https://www.chiplog.io/p/analysis-of-nvidia-dgx-sparks-gb10 ; backend.ai (memory-bound bottleneck) https://www.backend.ai/blog/2026-02-is-dgx-spark-actually-a-blackwell ; llama.cpp GB10 bandwidth-wall https://github.com/ggml-org/llama.cpp/discussions/16578",
+  "Tenstorrent RoPE single-op ~10.2us datapoint: https://clehaxze.tw/gemlog/2025/10-26-building-the-rope-operation-for-tensorrent-hardware.gmi",
+  "Local corpus ground-truth files: /home/bud/ditto/KernelBud/autokernel/reference.py, kernels/rotary_embedding.py, kernels/cuda/rotary_embedding.py, bench.py (tolerances/shapes/flops_fn/bytes_fn), extract.py"
+ ]
+}

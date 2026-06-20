@@ -1,0 +1,196 @@
+{
+ "kernel_type": "matmul",
+ "math": "Dense general matrix-matrix multiply (GEMM). Given A \u2208 R^{M\u00d7K} and B \u2208 R^{K\u00d7N}, the output C \u2208 R^{M\u00d7N} is defined elementwise as:\n\n  C[i,j] = sum_{k=0}^{K-1} A[i,k] * B[k,j]    for 0 \u2264 i < M, 0 \u2264 j < N\n\nThis is exactly the harness reference `reference.matmul_ref(A, B) = torch.matmul(A, B)` (a plain 2-D `A @ B`, no transpose, no alpha/beta/bias \u2014 i.e. the BLAS C = \u03b1\u00b7op(A)\u00b7op(B) + \u03b2\u00b7C with \u03b1=1, \u03b2=0, op = identity). FLOP count (the harness `flops_fn`) is 2\u00b7M\u00b7N\u00b7K (one multiply + one add per inner term). Reference-semantics rules that a correct kernel MUST match (PyTorch/ATen, which dispatch to cuBLAS/cuBLASLt on CUDA, oneDNN/MKL on CPU):\n  \u2022 Accumulation is done in a HIGHER-precision accumulator than the inputs. For fp16/bf16 inputs ATen accumulates in fp32 and casts the result back to the input dtype. For fp32 inputs the GPU path may use TF32 tensor cores (10-bit mantissa inputs, fp32 accumulate) \u2014 but in PyTorch \u22651.12 `torch.backends.cuda.matmul.allow_tf32` defaults to False, so the fp32 reference is true IEEE fp32 unless TF32 is explicitly enabled. A generated fp32 kernel must therefore NOT silently use TF32 if it wants to match the tight fp32 tolerance.\n  \u2022 Output dtype = input dtype (fp16 in \u2192 fp16 out, bf16 in \u2192 bf16 out, fp32 in \u2192 fp32 out). The accumulator is internal.\n  \u2022 Batched matmul (torch.bmm, 3-D) broadcasts over leading dims; the harness \"matmul\" key is the 2-D case only (batched_matmul is a separate key). PyTorch does NOT guarantee (A@B)[0] is bit-identical to A[0]@B[0] because batches are fused \u2014 kernels are only required to match within tolerance, not bitwise.\n  \u2022 Mathematically C[i,j] is a length-K dot product; floating-point non-associativity means the answer depends on reduction/tiling order, so \"correct\" is defined by allclose within dtype tolerance, never bitwise equality.",
+ "reference_impls": [
+  {
+   "platform": "nvidia",
+   "source": "cuBLAS / cuBLASLt (CUDA 12.x, 12.9)",
+   "notes": "Vendor BLAS that ATen/torch.matmul dispatches to on CUDA. cublasGemmEx / cublasLtMatmul; fp16/bf16/tf32/fp8 (e4m3,e5m2) tensor-core paths, fp32 accumulate. cuBLAS 12.9 adds channel/block-scaled FP8 (Hopper) and block-scaled FP4 CUDA_R_4F_E2M1 (Blackwell), plus BF16x3/BF16x6 FP32 emulation (3-4x faster than native FP32 on Hopper/Blackwell). This is the de-facto performance oracle a generated kernel is compared against.",
+   "url": "https://developer.nvidia.com/blog/boosting-matrix-multiplication-speed-and-flexibility-with-nvidia-cublas-12-9/"
+  },
+  {
+   "platform": "nvidia",
+   "source": "CUTLASS 3.x / 4.x + CuTe",
+   "notes": "Open-source CUDA C++ template library + Python DSL for GEMM. Warp-specialized, TMA + async copy, wgmma (Hopper) / tcgen05.mma (Blackwell, warp-level, 256KB TMEM). Supports FP64/FP32/TF32/FP16/BF16/FP8(e5m2,e4m3)/NVFP4/MXFP4/MXFP6/MXFP8/INT8/INT4/1b. Example 74 is Blackwell Stream-K GEMM. Reference for studying near-peak GEMM and for the Stream-K decomposition.",
+   "url": "https://github.com/NVIDIA/cutlass"
+  },
+  {
+   "platform": "portable",
+   "source": "Triton matmul tutorial (03-matrix-multiplication) + 09-persistent-matmul",
+   "notes": "Canonical portable GEMM. @triton.autotune over BLOCK_SIZE_M/N/K, GROUP_SIZE_M, num_stages, num_warps; FP32 accumulator with `acc += tl.dot(a,b)`; L2-friendly grouped/super-block tile ordering (GROUP_SIZE_M=8) gains >10% (220\u2192245 TFLOPS on A100); optional fused activation (leaky_relu) while acc still in fp32; fp8 (float8_e5m2) variant with B transposed. Persistent-matmul tutorial adds SM-count grid + TMA + warp-specialization for Hopper/Blackwell. This is essentially the autokernel baseline kernel (kernels/matmul.py).",
+   "url": "https://triton-lang.org/main/getting-started/tutorials/03-matrix-multiplication.html"
+  },
+  {
+   "platform": "nvidia",
+   "source": "FlashAttention repo (Dao-AILab) / FlashAttention-2/3",
+   "notes": "Not GEMM per se but the canonical fused QK^T and PV matmuls inside attention; GEMM building block reused. FA3 uses Hopper wgmma + TMA + warp-specialized producer/consumer + fp8. Relevant as the attention-fused matmul reference and for the 'matmul throughput sets the attention roofline' relationship.",
+   "url": "https://github.com/Dao-AILab/flash-attention"
+  },
+  {
+   "platform": "nvidia",
+   "source": "Liger-Kernel (Triton)",
+   "notes": "Fused Triton kernels for LLM training (RMSNorm, RoPE, fused-linear-cross-entropy). Its fused-linear+CE keeps the projection GEMM and loss in one kernel to avoid materializing the [batch, vocab] logits matrix; relevant as a fused-matmul-epilogue reference. ~20% throughput / ~60% memory vs HF.",
+   "url": "https://github.com/linkedin/Liger-Kernel"
+  },
+  {
+   "platform": "amd",
+   "source": "rocBLAS / hipBLASLt / Composable Kernel (CK, ck_tile) / MIOpen",
+   "notes": "AMD GEMM stack ATen uses on ROCm. CK/ck_tile implements block-GEMM on CDNA3/4 with MFMA matrix cores (mfma_16x16 usually beats mfma_32x32). hipBLASLt is the tuned LT-style API; GEMM autotuning yields up to 7.2x throughput. Each CDNA3 CU has 4 MFMA engines (FP8/FP16/BF16/FP32/FP64).",
+   "url": "https://github.com/ROCm/composable_kernel"
+  },
+  {
+   "platform": "amd",
+   "source": "AOTriton / Triton-on-ROCm",
+   "notes": "Ahead-of-time-compiled Triton kernels for AMD; the same Triton matmul tutorial runs on gfx942 (MI300) with HIP-specific autotune configs (BLOCK 32-256, GROUP_SIZE_M 4-6, num_warps=8, num_stages=2, matrix_instr_nonkdim, waves_per_eu, kpack). Portable correctness oracle on AMD.",
+   "url": "https://github.com/ROCm/aotriton"
+  },
+  {
+   "platform": "intel",
+   "source": "oneMKL / oneDNN / XeTLA",
+   "notes": "Intel GEMM: oneMKL cblas_*gemm and oneDNN brgemm (block-reduce GEMM, the inner microkernel) for CPU and Xe GPU; XeTLA (Xe Templates for Linear Algebra) is the CUTLASS-equivalent for Intel Xe (XMX matrix engines, Ponte Vecchio/Max). torch.matmul on XPU dispatches here. oneMKL bf16 GEMM up to ~4x fp32 on 4th-gen Xeon (AMX).",
+   "url": "https://github.com/intel/xetla"
+  },
+  {
+   "platform": "cpu",
+   "source": "oneDNN brgemm / Eigen / libxsmm / PyTorch Inductor (torch.compile)",
+   "notes": "CPU GEMM oracles: oneDNN brgemm microkernel (AMX/AVX-512/VNNI), Eigen (header-only, used by TF), libxsmm (JIT small-GEMM microkernels, the de-facto CPU GEMM perf reference). torch.compile Inductor generates C++/OpenMP GEMM templates. Reference for CPU correctness and the libxsmm-relative %-of-peak metric. Optimal AVX-512 microtile M=8,N=32.",
+   "url": "https://github.com/libxsmm/libxsmm"
+  },
+  {
+   "platform": "portable",
+   "source": "KernelBench (ScalingIntelligence) Level 1 + autokernel reference.matmul_ref",
+   "notes": "KernelBench Level-1 includes single-kernel matmul problems (square, irregular, tall/skinny, with/without bias). Reference Model is a torch.nn module wrapping torch.matmul; ModelNew must match within randomized-input allclose over n_correctness trials and is scored by fast_1 (correct & faster than torch) / fast_2 (correct & \u22652x). autokernel's own oracle is reference.matmul_ref = torch.matmul (DO NOT MODIFY) with the bench.py tolerances.",
+   "url": "https://github.com/ScalingIntelligence/KernelBench"
+  }
+ ],
+ "perf_baselines": [
+  {
+   "hardware": "A100 SXM (80GB)",
+   "metric": "TFLOPS fp16/bf16 tensor (achievable, large square)",
+   "value": "~250 TFLOPS cuBLAS (~251.8 at M=N=K large); ~80% of the 312 TFLOPS dense fp16 tensor peak",
+   "source": "NVIDIA A100 datasheet (312 TF fp16 dense peak) + Triton/cuBLAS A100 benchmarks; arxiv mixed-precision tensor-core papers"
+  },
+  {
+   "hardware": "A100 SXM (80GB)",
+   "metric": "TFLOPS fp16 \u2014 Triton tutorial vs cuBLAS",
+   "value": "Triton ~245 TFLOPS (after GROUP_SIZE_M L2 reorder, up from ~220); cuBLAS parity ~250; Triton reaches >90% of cuBLAS/peak",
+   "source": "https://triton-lang.org/main/getting-started/tutorials/03-matrix-multiplication.html"
+  },
+  {
+   "hardware": "A100 SXM",
+   "metric": "fp32 (non-tensor SGEMM) TFLOPS",
+   "value": "19.5 TFLOPS theoretical peak (fp32 CUDA core); TF32 tensor path 156 TF dense",
+   "source": "https://hazyresearch.stanford.edu/blog/2023-07-17-flash2 (cites 19.5 TF non-matmul) + A100 datasheet"
+  },
+  {
+   "hardware": "H100 SXM5",
+   "metric": "fp16/bf16 tensor peak + cuBLAS achievable",
+   "value": "989 TFLOPS dense fp16/bf16 tensor peak (1979 with 2:4 sparsity); cuBLAS achievable ~70-80% (~700-790 TFLOPS) at 4096-8192 square; cuBLAS gives 3x fp16, 2.8x bf16 speedup vs A100 PCIe",
+   "source": "https://developer.nvidia.com/blog/new-cublas-12-0-features-and-matrix-multiplication-performance-on-nvidia-hopper-gpus/ + H100 datasheet (989 TF peak)"
+  },
+  {
+   "hardware": "H100",
+   "metric": "Triton fp16 vs cuBLAS (per-size sweep)",
+   "value": "cuBLAS 102.6-721.6 TFLOPS across sizes; Triton 77.8-369.8 TFLOPS (with ENABLE_TMA/ENABLE_MMA_V3); CUTLASS 3.5.1 ~235+ TFLOPS at 8192 (~75% peak utilization figure)",
+   "source": "https://github.com/openai/triton/issues/2339 + CUTLASS performance docs"
+  },
+  {
+   "hardware": "H100 SXM5",
+   "metric": "FlashAttention-2/3 fp16 (attention-fused matmul)",
+   "value": "FA2 up to 335 TFLOPS (~35% util); FA3 up to 740 TFLOPS fp16 (~75% peak), FP8 ~1.2 PFLOPS; FA3 is 1.5-2.0x FA2 fwd",
+   "source": "https://pytorch.org/blog/flashattention-3/ ; https://hazyresearch.stanford.edu/blog/2023-07-17-flash2"
+  },
+  {
+   "hardware": "MI300X (CDNA3)",
+   "metric": "fp16/bf16 tensor peak + achievable",
+   "value": "1307 TFLOPS fp16 / ~1300 bf16 dense peak; tuned hipBLASLt reaches ~94% (e.g. 708/751 TFLOPS); typical rocBLAS/hipBLASLt ~50-85% (fp16 ~85%, bf16 ~80% efficiency at 4096-32896); GEMM tuning gives up to 7.2x",
+   "source": "https://www.nscale.com/blog/nscale-benchmarks-amd-mi300x-gpus-with-gemm-tuning... ; https://www.scalarlm.com/blog/scalarlm-benchmarking-mi300x-bf16-gemm/ ; arxiv 2510.27583"
+  },
+  {
+   "hardware": "B200 (Blackwell)",
+   "metric": "tensor peak",
+   "value": "2250 TFLOPS dense fp16/bf16, 4.5 PFLOPS fp16 with sparsity; 9 PFLOPS fp8; 18 PFLOPS fp4; sustains up to ~93% of peak at moderate sizes (\u22654096)",
+   "source": "https://www.civo.com/blog/comparing-nvidia-b200-and-h100 + B200 datasheet"
+  },
+  {
+   "hardware": "GB200 NVL",
+   "metric": "cuBLAS 12.9 block-scaled FP4 absolute",
+   "value": "up to 6787 TFLOPS/s FP4 compute-bound matmul; FP4 2.3x over FP8 on Blackwell",
+   "source": "https://developer.nvidia.com/blog/boosting-matrix-multiplication-speed-and-flexibility-with-nvidia-cublas-12-9/"
+  },
+  {
+   "hardware": "Intel Ponte Vecchio (Max GPU)",
+   "metric": "XMX bf16/fp16 peak",
+   "value": "839 TFLOPS bf16 and fp16 (XMX matrix engines)",
+   "source": "Intel Hot Chips 34 Ponte Vecchio architecture presentation (hc34.hotchips.org)"
+  },
+  {
+   "hardware": "CPU (Intel Xeon GNR / Granite Rapids, AMX)",
+   "metric": "bf16 GEMM TFLOPS",
+   "value": "oneDNN ~41 TFLOPS bf16 (GNR); tuned space-filling-curve GEMM 74 TFLOPS; AMX gives up to 16x fp32-AVX512 peak; oneMKL bf16 up to 4x fp32 on 4th-gen Xeon",
+   "source": "arxiv 2601.16294 (SFC-CA) ; https://www.intel.com/.../performance-benchmarks-onemkl-on-xeon-processors.html"
+  },
+  {
+   "hardware": "NVIDIA GB10 (DGX Spark, sm_121, 48 SM)",
+   "metric": "tensor + bandwidth measured",
+   "value": "NVFP4 dense ~497-504 TFLOPS (\u2248100% of 500 spec), NVFP4 2:4-sparse ~990-1022 TFLOPS (\u22481 PFLOP); FP32 CUDA-core 31 TFLOPS; memory 273 GB/s spec, measured 200-213 GB/s (~73-78%). Implied dense fp16/bf16 tensor \u2248125 TFLOPS, fp8 \u2248250 TFLOPS (2x/4x ratio below NVFP4 dense).",
+   "source": "https://forums.developer.nvidia.com/t/gb10-really-does-hit-1-pflop-nvfp4-2-4-sparse... ; https://docs.nvidia.com/dgx/dgx-spark/hardware.html ; https://www.lmsys.org/blog/2025-10-13-nvidia-dgx-spark/"
+  }
+ ],
+ "correctness": {
+  "dtype_tolerances": "autokernel bench.py (the binding oracle): fp16 atol=1e-2, rtol=1e-2; bf16 atol=2e-2, rtol=2e-2; fp32 atol=1e-4, rtol=1e-4 \u2014 applied via allclose vs torch.matmul. These are the values a generated matmul kernel must pass. Cross-check with literature: Triton matmul tutorial uses fp16 torch.allclose(atol=1e-2, rtol=0) and fp8 atol=0.125, rtol=0. General GEMM practice: fp16 rtol\u22481e-2/atol\u22481e-2 (~3-4 sig figs), bf16 rtol\u22481.6e-2 (8-bit mantissa, ~2-3 sig figs, so 2e-2 is appropriate), fp32 rtol\u22481e-5..1e-4 (1e-4 here leaves headroom for reduction-order differences; if TF32 is used, error grows to ~1e-3 and the 1e-4 fp32 tol will FAIL \u2014 so fp32 kernels must use true fp32). Tolerance must scale with K: error of a length-K fp16-accumulate dot grows ~sqrt(K)\u00b7eps, so large-K shapes (deep_k K=8192, llm_mlp K=4096) are the tightest; using fp32 accumulation keeps it within tol.",
+  "numerical_stability": "Key techniques a correct/competitive matmul must use: (1) FP32 ACCUMULATION for fp16/bf16 inputs \u2014 accumulate the K-dot in fp32 then cast to output dtype; this is the single most important rule (PyTorch's allow_fp16/bf16_reduced_precision_reduction controls whether the library is allowed to truncate the accumulator \u2014 kernels should keep fp32 accum to match the reference and avoid spurious inf). (2) Split-K / Stream-K reductions must accumulate partial tiles in fp32 (and atomic-add or a separate reduction in fp32) to avoid precision loss. (3) For very large K, hierarchical/tree reduction in fp32 reduces error vs a long serial sum. (4) TF32 for fp32 inputs is a speed/accuracy trade \u2014 only valid if the fp32 tolerance is relaxed (it is NOT under the 1e-4 harness tol). (5) Tensor-core MMA instructions already accumulate in fp32 internally on NVIDIA/AMD; the kernel must not down-cast the accumulator between K-tiles. Welford/online-softmax/log-sum-exp do NOT apply to plain GEMM (they belong to normalization/softmax/attention) but DO apply to fused-matmul epilogues like fused-linear-cross-entropy or attention's PV\u00b7softmax.",
+  "edge_cases": [
+   "Non-power-of-2 / non-tile-multiple M,N,K (harness edges 1023, 1537, 4097): need boundary masking on loads/stores (mask = offs_m<M & offs_n<N, other=0.0) or padding; a naive kernel that assumes M,N,K divisible by BLOCK reads/writes out of bounds or drops the K-tail. Wave/tile quantization leaves a partially-full 'tail wave' that tanks utilization \u2014 Stream-K/Split-K fixes this.",
+   "Tall-skinny (8192x1024x1024) and fat (1024x8192x1024): too few tiles in one dim underutilize SMs \u2192 need Split-K or persistent kernels to fill the 48 SMs on GB10.",
+   "Deep-K (K=8192) and llm_mlp (K=4096): long fp16 accumulation; fp32 accumulate mandatory or error exceeds 1e-2 fp16 tol; risk of fp16 overflow to inf in the result if reduced-precision reduction is on.",
+   "Overflow/underflow: fp16 max \u2248 65504 \u2014 large K with large-magnitude inputs overflows the final cast (and any reduced-precision intermediate) to inf even when fp32-representable; bf16 has fp32 dynamic range so overflows less but loses mantissa. randn inputs (mean 0) keep magnitudes ~sqrt(K), so C entries ~N(0, K) \u2192 std ~90 for K=8192, well within fp16 range, but adversarial inputs break naive kernels.",
+   "Near-zero cancellation / catastrophic cancellation: dot products of opposite-sign terms lose significance; fp32 accumulation mitigates, fp16 accumulation does not (relative error blows up where |C[i,j]| << sum|A\u00b7B|).",
+   "K=0 / empty dims \u2192 must return zeros of correct shape/dtype (torch.matmul returns a zero matrix). Non-contiguous / transposed strides (A.T @ B) \u2014 kernel must honor strides, not assume row-major.",
+   "dtype/layout mismatch: bf16 has only 8 mantissa bits so even the EXACT math rounds; allclose must use the bf16 (2e-2) tol, not the fp16 one."
+  ]
+ },
+ "optimization_knobs": [
+  "Tiling / block sizes (all platforms): BLOCK_M\u00d7BLOCK_N\u00d7BLOCK_K register/shared-mem tiles. NVIDIA sweet spots 128\u00d7256\u00d764, 128\u00d7128\u00d732/64, 64\u00d7256\u00d732 (Triton tutorial CUDA configs). AMD/MI300 favors mfma_16x16 micro-tiles, BLOCK 32-256, GROUP_SIZE_M 4-6, kpack/matrix_instr_nonkdim. CPU (AVX-512) micro-tile M=8,N=32; AMX 16\u00d716 tiles via brgemm.",
+  "Tensor/matrix cores: NVIDIA wgmma (Hopper, warp-group 128-thread) / tcgen05.mma (Blackwell, warp-level 32-thread + 256KB TMEM) / mma.sync (Ampere); AMD MFMA (4 engines/CU on CDNA3); Intel XMX; CPU AMX tiles / AVX-512 VNNI. Always fp32-accumulate. Pick instruction precision (fp16/bf16/tf32/fp8/fp4) to maximize FLOPS within tolerance.",
+  "L2-aware tile scheduling: grouped/super-block ordering (GROUP_SIZE_M=8) so neighboring CTAs reuse A/B rows in L2 (>10% gain, 220\u2192245 TFLOPS A100). Threadblock swizzling / rasterization order.",
+  "Async copy + software pipelining: cp.async (Ampere), TMA bulk async (Hopper/Blackwell), num_stages (Triton, 2-5) double/triple-buffers shared memory to overlap global load with MMA; AMD uses ds_read/buffer_load with num_stages=2.",
+  "Split-K / Stream-K decomposition: partition the K loop across CTAs and reduce partials (in fp32) when M\u00b7N gives too few tiles to fill all SMs or to remove the partial tail wave. CUTLASS DecompositionMode {DataParallel, SplitK, StreamK, Heuristic}. Critical for tall/skinny, fat, and the 48-SM GB10.",
+  "Persistent kernels: launch exactly #SM CTAs that loop over output tiles (Triton 09-persistent-matmul); amortizes launch + keeps TMA/pipelines warm; pairs with warp specialization (producer/consumer warps) on Hopper/Blackwell.",
+  "Vectorization & alignment: 128-bit (float4/half8) vectorized global loads/stores, padded/swizzled shared memory to avoid bank conflicts, ensure 16-byte alignment of M/N/K leading dims; on CPU, AVX-512/AMX vector width + cache blocking.",
+  "Epilogue fusion: fuse bias add, activation (leaky_relu/gelu/silu), scaling, and even cross-entropy into the GEMM epilogue while the accumulator is still fp32 (Liger fused-linear-CE, Triton ACTIVATION param) to cut HBM traffic and kernel launches.",
+  "Occupancy tuning: num_warps (4/8), registers-per-thread vs shared-mem-per-block trade to keep enough resident warps; AMD waves_per_eu; balance against larger tiles (which raise arithmetic intensity but lower occupancy)."
+ ],
+ "canonical_shapes": [
+  "Square sweep (the classic GEMM roofline plot): 128, 256, 512, 1024, 2048, 4096, 8192 (M=N=K) \u2014 autokernel uses 128/512/1024/2048/4096; CUTLASS/cuBLAS report 4096 and 8192 for near-peak.",
+  "M=N=K=8192 \u2014 the standard 'large square' point where cuBLAS/CUTLASS reach max TFLOPS (~75-80% of peak).",
+  "Tall-skinny: M=8192, N=1024, K=1024 (autokernel 'tall'); and fat: M=1024, N=8192, K=1024 ('wide') \u2014 stress SM utilization / need split-K.",
+  "Deep-K: M=1024, N=1024, K=8192 (autokernel 'deep_k') \u2014 stresses fp32-accumulate precision.",
+  "LLM QKV projection: M=4096, N=4096, K=512 (autokernel 'llm_qkv'); attention-shaped low-K GEMM.",
+  "LLM MLP (Llama-7B FFN): M=4096, N=11008, K=4096 (autokernel 'llm_mlp') \u2014 11008 = Llama-2-7B intermediate size; the canonical transformer FFN GEMM.",
+  "Irregular / edge (break naive tiling): M=N=K=1023, M=N=K=1537, and M=N=4097,K=512 (autokernel edge_sizes) \u2014 non-tile-multiple, force masking; KernelBench Level-1 likewise includes irregular and tall/skinny matmul problems.",
+  "Batched GEMM shapes for attention (separate batched_matmul key): e.g. [batch\u00b7heads, seq, head_dim] with head_dim 64/128 \u2014 QK^T and PV inside flash-attention."
+ ],
+ "gb10_target": "Best estimate for GB10 (48 SM Blackwell sm_121, 273 GB/s, ~125 TFLOPS dense fp16/bf16 tensor, ~250 fp8, ~500 NVFP4-dense, 31 TFLOPS fp32 CUDA-core):\n\nROOFLINE / regime split. GEMM arithmetic intensity is ~ (2\u00b7M\u00b7N\u00b7K)/((MK+KN+MN)\u00b7bytes). The compute-vs-memory crossover (machine balance) for fp16 is 125e12 FLOP/s \u00f7 273e9 B/s \u2248 458 FLOP/byte \u2192 ~229 multiply-adds/byte. A square fp16 GEMM of size n has AI \u2248 n/3 FLOP/byte\u00b7... \u2192 in practice square matmuls become compute-bound for K and n \u2273 ~512-1024; small/skinny ones are bandwidth-bound.\n\n(1) Large compute-bound fp16/bf16 (square \u22651024-2048, deep_k, llm_mlp): expect a well-tuned kernel (Triton with TMA + tcgen05 path, or cuBLAS) to reach ~55-75% of the 125 TFLOPS dense peak \u2192 ~70-95 TFLOPS fp16/bf16. Rationale: H100/B200 cuBLAS hit 70-80% and even Triton 60-75%; GB10 is the same Blackwell tensor-core ISA but only 48 SMs and a 140W power/thermal cap (sustained clocks lower than datacenter Blackwell), and the small SM count makes wave-quantization losses larger \u2014 so 55-75% is realistic, with cuBLAS/CUTLASS near the top of that band and a first-cut Triton kernel nearer 45-60% (~55-75 TFLOPS). fp8 roughly doubles to ~140-180 TFLOPS; NVFP4 ~250-380 TFLOPS dense.\n\n(2) fp32: capped at the 31 TFLOPS CUDA-core peak (no fp32 tensor path under the 1e-4 tol); expect ~20-26 TFLOPS achievable. Using TF32/BF16x3 emulation would be far faster (~3-4x) but violates the fp32 tolerance, so the honest fp32 target is ~20-26 TFLOPS.\n\n(3) Bandwidth-bound regime \u2014 tiny (128\u00b3), tall/skinny, fat, low-K (llm_qkv K=512): performance is gated by the MEASURED ~200-213 GB/s (not the 273 spec). E.g. M=N=K=128 fp16 moves ~98 KB and does 4.2 MFLOP \u2192 microscopic, launch-bound. These shapes will be far below peak TFLOPS and should be scored against an effective-bandwidth ceiling of ~200 GB/s, where a good kernel reaches ~70-85% (~140-180 GB/s effective). Split-K / persistent kernels are needed to fill 48 SMs on tall/skinny.\n\nPRACTICAL TARGETS for the harness on GB10: fp16/bf16 large-square (2048-4096) \u2248 70-90 TFLOPS (stretch ~95); bf16 same; fp32 \u2248 20-26 TFLOPS; small/skinny shapes judged on % of ~200 GB/s effective BW. A generated kernel matching cuBLAS/CUTLASS on GB10 is the ceiling; beating a naive Triton tile by reaching \u226560% of 125 TFLOPS (~75 TFLOPS) on the large square cases is a strong, achievable result. Caveat: published GB10 numbers are almost all NVFP4 (sparse 1-PFLOP marketing) or FP32-CUDA-core (11-31 TFLOPS); the ~125 TFLOPS dense fp16 figure is derived from the NVFP4-dense \u00f74 ratio and the stated spec, so the fp16/bf16 estimates should be validated by REAL measurement on the available GB10 (this is exactly what the harness enables).",
+ "sources": [
+  "autokernel local: /home/bud/ditto/KernelBud/autokernel/reference.py (matmul_ref = torch.matmul) and /home/bud/ditto/KernelBud/autokernel/bench.py KERNEL_CONFIGS['matmul'] (shapes, dtypes fp16/bf16/fp32, tolerances fp16 1e-2 / bf16 2e-2 / fp32 1e-4, flops 2MNK, edge sizes 1023/1537/4097)",
+  "https://triton-lang.org/main/getting-started/tutorials/03-matrix-multiplication.html (autotune configs, GROUP_SIZE_M L2 reorder 220\u2192245 TFLOPS A100, fp32 accumulate, fp16 allclose atol=1e-2 rtol=0, fp8 atol=0.125)",
+  "https://triton-lang.org/main/getting-started/tutorials/09-persistent-matmul.html (persistent + TMA matmul for Hopper/Blackwell)",
+  "https://github.com/NVIDIA/cutlass (CUTLASS 3.x/4.x, CuTe, wgmma/tcgen05, NVFP4/MXFP4, Stream-K example 74; ~235 TFLOPS / ~75% peak H100)",
+  "https://developer.nvidia.com/blog/new-cublas-12-0-features-and-matrix-multiplication-performance-on-nvidia-hopper-gpus/ (H100 vs A100 speedups: 3x fp16, 2.8x bf16, 4.8x fp8)",
+  "https://developer.nvidia.com/blog/boosting-matrix-multiplication-speed-and-flexibility-with-nvidia-cublas-12-9/ (cuBLAS 12.9: GB200 FP4 6787 TFLOPS, FP32 emulation 3-4x, block-scaled FP8/FP4)",
+  "https://docs.pytorch.org/docs/2.12/notes/numerical_accuracy.html and CUDA semantics (fp16/bf16 reduced-precision reduction flags, TF32 allow_tf32 default False since 1.12, batched != looped, no bitwise guarantee)",
+  "https://hazyresearch.stanford.edu/blog/2023-07-17-flash2 (FA2: A100 230 TFLOPS/73% of 312 peak, 19.5 TF fp32 non-matmul, H100 335 TFLOPS, up to 9x vs PyTorch)",
+  "https://pytorch.org/blog/flashattention-3/ (FA3: H100 740 TFLOPS fp16/75% peak, fp8 1.2 PFLOPS, 1.5-2.0x FA2)",
+  "https://github.com/ScalingIntelligence/KernelBench (Level-1 matmul, fast_1/fast_2 metrics, allclose over n_correctness trials, L40S/ROCm)",
+  "https://arxiv.org/pdf/2301.03598 + https://research.colfax-intl.com/cutlass-tutorial-persistent-kernels-and-stream-k/ (Stream-K work-centric decomposition, wave-quantization tail, up to 14x/6.7x over cuBLAS/CUTLASS, CUTLASS DecompositionMode)",
+  "https://www.nscale.com/blog/nscale-benchmarks-amd-mi300x-gpus-with-gemm-tuning-improves-throughput-and-latency-by-up-to-7-2x and https://www.scalarlm.com/blog/scalarlm-benchmarking-mi300x-bf16-gemm/ and arxiv 2510.27583 (MI300X: 1307 TF fp16 peak, hipBLASLt ~94%/708-751 TFLOPS, fp16 85%/bf16 80% efficiency)",
+  "https://rocm.docs.amd.com/projects/composable_kernel/en/develop/conceptual/ck_tile/hardware/gemm_optimization.html (CK block-GEMM, mfma_16x16 > mfma_32x32, CDNA3 4 MFMA engines/CU)",
+  "https://www.civo.com/blog/comparing-nvidia-b200-and-h100 + B200 datasheet (B200 2250 TF fp16 dense, 9 PF fp8, 18 PF fp4, ~93% sustained)",
+  "https://docs.nvidia.com/dgx/dgx-spark/hardware.html (GB10 official: Blackwell 5th-gen Tensor Cores, 6144 CUDA cores, 273 GB/s LPDDR5x, 1 PFLOP FP4-sparse, 128GB)",
+  "https://forums.developer.nvidia.com/t/gb10-really-does-hit-1-pflop-nvfp4-2-4-sparse-measured-with-an-open-source-tool-to-reproduce-it/373618 (GB10 measured: NVFP4 dense 497-504 TFLOPS, sparse 990-1022; memory 200-213 GB/s of 273)",
+  "https://www.lmsys.org/blog/2025-10-13-nvidia-dgx-spark/ + https://www.tomshardware.com/pc-components/gpus/nvidia-dgx-spark-review/2 (GB10 review: 273 GB/s bottleneck, FP32 31 TFLOPS, dense ~500 TF NVFP4, tps benchmarks)",
+  "Intel Ponte Vecchio Hot Chips 34 (839 TFLOPS bf16/fp16 XMX); https://www.intel.com/content/www/us/en/developer/articles/technical/performance-benchmarks-onemkl-on-xeon-processors.html (oneMKL bf16 4x fp32); arxiv 2601.16294 (oneDNN GNR 41 TFLOPS bf16, AMX 16x AVX512)",
+  "https://arxiv.org/abs/2410.10989 Liger-Kernel (fused-linear-CE matmul epilogue, ~20% throughput / ~60% memory)"
+ ]
+}

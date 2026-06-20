@@ -1,0 +1,116 @@
+{
+ "kernel_type": "layernorm",
+ "math": "unused",
+ "reference_impls": [],
+ "canonical_shapes": [
+  "Triton tutorial (05-layer-norm): M=4096 rows, N (feature) = 512*i for i in 2..31 => N in {1024,1536,...,15872}, dtype fp16; perf reported at N=8192. Constraint: BLOCK_SIZE=min(65536//elem_size, next_pow2(N)); feature must be <64KB.",
+  "KernelBench level1/40_LayerNorm: x=(16,64,256,256) fp32, normalized_shape=(64,256,256) => 16 rows x 4,194,304 elements/row, eps=1e-5, affine w=1/b=0 (default nn.LayerNorm init). This is an extreme large-N/few-rows reduction (only 16 independent rows).",
+  "Transformer/LLM-realistic (most common in practice): x=(batch*seq, hidden), normalize over hidden. Typical hidden N in {768 (BERT-base/GPT2), 1024, 2048, 4096 (Llama-7B), 5120 (13B), 8192 (70B)}; rows = batch*seq in {2048..65536}. dtype bf16/fp16.",
+  "Liger-Kernel / Tri-RMSNorm style sweeps: rows fixed (e.g. 4096 or 8192), hidden swept over powers/multiples of 2 up to ~16384, bf16, measured in GB/s vs peak.",
+  "Apex/llm.c (GPT-2): rows = B*T (e.g. 8*1024=8192 or larger), N=768/1024/1600, fp32 and mixed bf16."
+ ],
+ "gb10_target": "GB10 is memory-bandwidth-bound for LayerNorm (arithmetic intensity well under 1 FLOP/byte; ~8-10 FLOPs/element but a full read+write of the activation). The kernel is a pure streaming op: minimum DRAM traffic = read X + write Y + read affine (w,b). For the dominant case where rows*N >> N (affine amortized), bytes ~= 2 * rows * N * sizeof(dtype) (one read of X, one write of Y); affine adds 2*N*4 bytes once. So achievable GB/s, not TFLOPS, is the ceiling. Theoretical peak = 273 GB/s (LPDDR5X, 256-bit @ 8.533 Gbps, unified CPU+GPU). Realistic streaming efficiency on LPDDR5X unified memory is ~70-85% of peak: a well-written copy/normalize kernel should land ~190-230 GB/s (pure memcpy on similar parts hits ~85-90% but a two-buffer normalize with affine reload and the CPU sharing the bus realistically caps lower). Corroboration: Tom's Hardware measured the GB10 at 101 TFLOPS BF16 matmul vs 125 dense theoretical (~81% of compute peak), and the LMSYS/llm.c-class guidance is 70-85% of DRAM peak for memory-bound kernels; STREAM TRIAD on Grace-class LPDDR5X realizes ~70-80% of nominal. BEST ESTIMATE: a good Triton/CUDA LayerNorm on GB10 forward achieves ~200-230 GB/s effective (~73-84% of 273), translating at fp16 (2 B/elem, 2x traffic) to roughly 50-58 GMelem/s of throughput; e.g. for x=(8192,4096) fp16 (~134 MB read+write) expect ~0.6-0.7 ms. fp32 doubles bytes so ~half the element-rate. The KernelBench (16,64,256,256) fp32 shape is 256 MB read + 256 MB write = 512 MB / ~210 GB/s => ~2.4 ms; only 16 rows means launch must parallelize WITHIN a row (split-N reduction / cooperative blocks) to fill 48 SMs - a naive one-row-per-program kernel will badly underutilize GB10 (only 16 programs). Compute (125 TFLOPS fp16) is never the limiter; the entire optimization target is hitting >=75% of 273 GB/s and keeping all 48 SMs busy.",
+ "optimization_knobs": [
+  "BLOCK_SIZE / tiling: Triton uses BLOCK_SIZE = next_pow2(N) capped at 65536//elem_size (the '<64KB per feature' limit). For N that fits, one program loads the whole row; for large N (e.g. KernelBench 4.19M) you MUST loop/tile the row and use a split/cooperative reduction. Choose BLOCK ~1024-4096 elems/iter; pick num_warps 4-8 (Triton autotunes 1,2,4,8,16,32 warps).",
+  "fp32 accumulation: always accumulate mean/var in fp32 (tl.float32 / accscalar_t) even for fp16/bf16 inputs; load .to(tl.float32), store cast back. Non-negotiable for correctness at the corpus tolerances.",
+  "Single-pass Welford vs two-pass: Apex/ATen use Welford online (count, mu, sigma2 with delta updates) to avoid catastrophic cancellation of E[x^2]-E[x]^2 and to read X once. Triton tutorial uses a simpler two-pass-in-registers (mean then var) since the whole row is resident; for large-N streamed kernels prefer single-pass Welford to halve DRAM reads. Welford warp-reduce via butterfly shuffle (5 XOR-shuffle steps over 32 lanes) + shared-memory inter-warp merge (cuChanOnlineSum).",
+  "Vectorization: vectorized 128-bit loads/stores (float4 / x128, Apex uses vectorized half2/float4 paths; llm.c 'x128' packs). Ensure N (channel count C) multiple of 8 for fp16/bf16 vectorized paths (cuDNN requires C%8==0). Coalesced contiguous access along the normalized dim.",
+  "Occupancy / row parallelism: for few-rows-large-N (KernelBench), parallelize the reduction WITHIN a row across multiple thread blocks (split-N + atomic/2-stage combine) so all 48 SMs (GB10) / 132 SMs (H100) are filled; one-program-per-row starves the GPU when rows < #SMs. For many-rows-small-N, one warp/block per row is ideal.",
+  "Fusion: fuse the affine (w*x_hat+b), and fuse adjacent ops (residual-add + LayerNorm, or LayerNorm + following GEMM bias) to cut intermediate-tensor DRAM traffic - this is the main Liger/Inductor/torch.compile win (PyTorch eager launches several small kernels => 10-20% of peak; fusion => 80-88%).",
+  "Cache rstd/mean: Liger-Kernel caches inv-std (rstd) and mean from forward for the backward pass (~30% LayerNorm speedup) instead of recomputing.",
+  "Async copy / pipelining: H100 TMA (cp.async.bulk) and A100 cp.async to overlap DRAM->shared with compute on streamed large-N; less impactful on bandwidth-saturated small kernels but helps the large-N reduction. GB10 (sm_121 Blackwell) supports cp.async/TMA-class copies.",
+  "AMD knobs (CK/Triton on MI300X): tune block size + waves/CU, use LDS for the reduction, AOTriton/rocm Triton autotune num_warps & num_stages; Composable Kernel exposes template tile/cluster params and supports operator fusion + multiple dtypes.",
+  "Intel knobs (oneDNN/XeTLA): oneDNN picks SYCL/Xe kernels automatically; on CPU use AVX-512 vectorized C++ codegen (Inductor) / oneDNN, fuse reduction+pointwise, multithread over rows with OpenMP; int8 output + zero-points supported in oneDNN LayerNorm."
+ ],
+ "perf_baselines": [
+  {
+   "hardware": "H100 SXM5 (peak 3352 GB/s)",
+   "metric": "GB/s (fp16 forward, M=4096, N=8192)",
+   "value": "Triton fused 765 GB/s vs PyTorch/Torch native 565 GB/s (~35% faster). ~23% of HBM3 peak at this shape (N=8192 is small per-row).",
+   "source": "Triton official tutorial 05-layer-norm (triton-lang.org/main/getting-started/tutorials/05-layer-norm.html)"
+  },
+  {
+   "hardware": "Data-center GPU (unnamed; H100/MI300X-class), bf16",
+   "metric": "GB/s, LayerNorm",
+   "value": "Best backend (Helion) 1949 GB/s, ~60% over the hand-written Triton baseline; another backend (Makora) 982 GB/s. Shows top kernels reach the high-GB/s regime where peak allows.",
+   "source": "Red Hat Emerging Tech, 'From hand-tuned to generated' cross-vendor Triton benchmark, Feb 2026 (next.redhat.com/2026/02/12/...)"
+  },
+  {
+   "hardware": "Generic GPU (Triton vs PyTorch eager)",
+   "metric": "% of peak memory bandwidth",
+   "value": "Well-fused Triton norm kernels hit 80-88% of peak bandwidth; PyTorch eager (multiple small kernels + intermediates) only 10-20%. RMSNorm fused = 88% of peak, ~8x over eager.",
+   "source": "Red Hat / Spheron Triton kernel writeups; Liger-Kernel paper (arxiv 2410.10989)"
+  },
+  {
+   "hardware": "A100 (peak 2039 GB/s)",
+   "metric": "% of DRAM peak for memory-bound kernels (incl. layernorm)",
+   "value": "Target 70% min, stretch >85% of peak DRAM BW; llm.c layernorm-fwd started at ~33% util, optimization target ~75% (2.2x). Memory-bound kernels measured ~70-78% of BW roof on A100.",
+   "source": "karpathy/llm.c discussion #331; jax-ml scaling-book roofline"
+  },
+  {
+   "hardware": "Liger-Kernel (multi-GPU LLM training)",
+   "metric": "LayerNorm op speedup + memory",
+   "value": "LayerNorm Triton kernel ~30% faster execution with minimal extra memory (caches rstd); overall Liger +20% throughput, -60% memory across fused kernels.",
+   "source": "Liger Kernel paper, arXiv 2410.10989 / OpenReview 36SjAIT42G"
+  },
+  {
+   "hardware": "NVIDIA Apex FusedLayerNorm (V100/A100)",
+   "metric": "kernels-per-op / qualitative",
+   "value": "Single fused CUDA kernel (Welford, fp32 accum, vectorized half) replacing PyTorch's multi-kernel path; standard go-to for faster LayerNorm in pre-Triton training stacks. (No single GB/s figure published; baseline reference for fusion + Welford.)",
+   "source": "NVIDIA/apex csrc/layer_norm_cuda_kernel.cu"
+  },
+  {
+   "hardware": "RTX 4050 (consumer)",
+   "metric": "latency, 1024x1024 fp32 forward",
+   "value": "Hand-CUDA vectorized kernel 0.0563 ms vs PyTorch LayerNorm 0.4447 ms (~7.9x) vs naive 2.39 ms (~42x). Demonstrates fusion+vectorization gap on small GPUs.",
+   "source": "aryagxr.com CUDA LayerNorm worklog"
+  },
+  {
+   "hardware": "NVIDIA GB10 / DGX Spark (peak 273 GB/s, 125 TFLOPS fp16, 48 SM)",
+   "metric": "measured compute anchor (no public layernorm GB/s)",
+   "value": "Tom's Hardware measured 101 TFLOPS BF16 / 207 TFLOPS FP8 matmul (~81% of 125 dense fp16 theoretical). No public LayerNorm bandwidth number yet; estimate 200-230 GB/s effective for a good kernel (see gb10_target).",
+   "source": "Tom's Hardware DGX Spark review (GB10 deep-dive, p2); NVIDIA DGX Spark datasheet (273 GB/s)"
+  },
+  {
+   "hardware": "MI300X (peak 5300 GB/s)",
+   "metric": "platform reference",
+   "value": "LayerNorm via Composable Kernel / AOTriton-path; no public per-op GB/s, but at 5.3 TB/s peak a fused kernel at 80% => ~4.2 TB/s ceiling. SDPA routes through AOTriton on ROCm.",
+   "source": "AMD ROCm Composable Kernel docs; ROCm release notes (AOTriton 0.11b)"
+  }
+ ],
+ "correctness": {
+  "dtype_tolerances": "KernelBench (the corpus's likely harness) uses torch.allclose with atol=rtol per dtype: fp32=1e-4, fp16=1e-2, bf16=1e-2 (from src/kernelbench/eval.py PRECISION_TOLERANCES, inspired by torchbench; torchbench says bf16/fp16 use 1e-3, relax to 1e-2 if too strict). Older KernelBench v0/v0.1 used fp32 atol=rtol=1e-2. Default num_correct_trials runs multiple random seeds and ALL must pass. For reference-style torch.testing.assert_close defaults (rtol,atol): fp32=(1.3e-6,1e-5), fp16=(1e-3,1e-5), bf16=(1.6e-2,1e-5). Practical LayerNorm guidance: fp32 atol/rtol ~1e-5..1e-4; fp16 atol~1e-2 rtol~1e-3; bf16 atol~1e-2 rtol~1.6e-2 (bf16's 7-bit mantissa forces the loosest bound). Always compare against the fp32-accumulated reference, then cast.",
+  "numerical_stability": "1) fp32 accumulation of mean and variance regardless of input dtype (load->fp32, compute, store->cast). 2) BIASED variance via either two-pass (mean, then sum((x-mean)^2)/N) when the whole row is register/shared-resident (Triton tutorial), OR single-pass Welford (Apex/ATen: count++, delta=x-mu, mu+=delta/count, sigma2+=delta*(x-mu_new)) to avoid catastrophic cancellation of E[x^2]-E[x]^2 and to read X once for large N. 3) eps added INSIDE sqrt: rstd=rsqrt(var+eps), eps default 1e-5. 4) Hardware rsqrtf for the reciprocal-sqrt. 5) Warp-shuffle butterfly reduction (parallel) + shared-mem inter-warp merge to combine partial Welford stats associatively. 6) For split-N (multi-block per row) reductions, combine partial (mean,M2,count) with Chan's parallel formula, not naive averaging.",
+  "edge_cases": [
+   "Non-power-of-2 N: BLOCK_SIZE=next_pow2(N) with mask=cols<N on load (other=0.0) and store; must NOT let padding zeros pollute the mean/variance (divide by true N, and exclude padding from the variance sum via tl.where(mask, x-mean, 0)). The corpus kernel already masks but note other=0 for X biases the mean unless you divide by exact N (it does).",
+   "Very large N (KernelBench 4,194,304/row): row exceeds any block; needs streamed loop + split-reduction; the 64KB single-feature assumption in the Triton tutorial is violated and would error.",
+   "Few rows (KernelBench has only 16): one-program-per-row starves a 48-SM (GB10) or 132-SM (H100) GPU; must parallelize within the row.",
+   "Near-zero variance / constant rows: var->0, rstd->1/sqrt(eps); fine if eps included, but a naive E[x^2]-E[x]^2 can go slightly negative -> NaN in sqrt. Welford or clamping needed.",
+   "fp16 overflow in sum-of-squares: large activations squared overflow fp16 (max ~65504); fp32 accumulation prevents this. bf16 has fp32 range so overflow is rarer but precision is worse.",
+   "Affine weight/bias dtype & masking: w,b must be loaded with other=1.0 (weight) / other=0.0 (bias) at padding lanes; mismatched dtype of w/b vs x; broadcasting over leading dims.",
+   "eps mismatch: using 1e-6 vs 1e-5, or adding eps to std instead of var, fails tolerance vs ATen.",
+   "Non-contiguous / strided inputs (stride!=N along normalized dim) break coalescing and naive pointer arithmetic.",
+   "Empty/degenerate rows (N=0) and N=1 (variance=0)."
+  ]
+ },
+ "sources": [
+  "Triton official tutorial 05-layer-norm: https://triton-lang.org/main/getting-started/tutorials/05-layer-norm.html (canonical fused kernel; 765 GB/s vs Torch 565 @ M=4096,N=8192 fp16; BLOCK=min(65536//elem,next_pow2(N)); fp32 accum; mask for non-pow2)",
+  "PyTorch LayerNorm docs (semantics, biased variance correction=0, eps=1e-5): https://docs.pytorch.org/docs/2.12/generated/torch.nn.LayerNorm.html and torch/nn/modules/normalization.py",
+  "DOCSAID torch LayerNorm mismatch (biased estimator confirmation): https://docsaid.org/en/blog/torch-layernorm-mismatch/",
+  "NVIDIA Apex FusedLayerNorm CUDA (Welford single-pass, fp32 accum, warp-shuffle): https://github.com/NVIDIA/apex/blob/master/csrc/layer_norm_cuda_kernel.cu",
+  "Liger-Kernel paper (LayerNorm ~30% faster, caches rstd; norms memory-bound; +20% throughput/-60% mem): https://arxiv.org/abs/2410.10989",
+  "Red Hat 'From hand-tuned to generated' cross-vendor Triton benchmark, Feb 2026 (Helion 1949 GB/s ~60% over Triton; Makora 982 GB/s; bf16, TritonBench 25 warmup/100 rep): https://next.redhat.com/2026/02/12/from-hand-tuned-to-generated-a-reproducible-triton-gpu-kernel-benchmark-across-different-vendors/",
+  "KernelBench reference op (16,64,256,256) fp32 + eval tolerances (fp32=1e-4, fp16/bf16=1e-2, torch.allclose atol=rtol, num_correct_trials all-pass): https://github.com/ScalingIntelligence/KernelBench (KernelBench/level1/40_LayerNorm.py, src/kernelbench/eval.py)",
+  "KernelBench paper: https://scalingintelligence.stanford.edu/pubs/kernelbench.pdf",
+  "torch.testing.assert_close default dtype tolerances (fp16 rtol 1e-3, bf16 rtol 1.6e-2): https://github.com/pytorch/pytorch/blob/main/torch/testing/_comparison.py and https://docs.pytorch.org/docs/stable/testing.html",
+  "karpathy/llm.c #331 (layernorm-fwd ~33%->~75% BW; 70% min / >85% stretch of peak DRAM BW for memory-bound kernels): https://github.com/karpathy/llm.c/discussions/331",
+  "cuDNN frontend (LayerNorm/RMSNorm Graph API; Hopper/Blackwell; C%8 for fp16/bf16; slow JIT on cc12.0): https://github.com/NVIDIA/cudnn-frontend and https://docs.nvidia.com/deeplearning/cudnn/",
+  "Intel oneDNN LayerNorm primitive (CPU+GPU, 2-5D, int8 output, generic SYCL GPU): https://uxlfoundation.github.io/oneDNN/dev_guide_layer_normalization.html",
+  "PyTorch Inductor CPU (AVX-512 vectorized codegen + oneDNN fusion for memory-bound norms): https://www.intel.com/content/www/us/en/developer/articles/technical/accelerated-cpu-inference-with-pytorch-inductor.html and https://pytorch.org/blog/accelerating-inference/",
+  "AMD ROCm Composable Kernel (fusion, multi-dtype templates) + AOTriton (SDPA path): https://rocm.docs.amd.com/en/latest/how-to/llm-fine-tuning-optimization/optimizing-with-composable-kernel.html",
+  "DGX Spark / GB10 specs: 273 GB/s LPDDR5X, 256-bit @8.533Gbps, 128GB unified, sm_121: https://www.chiplog.io/p/analysis-of-nvidia-dgx-sparks-gb10 and https://www.lmsys.org/blog/2025-10-13-nvidia-dgx-spark/",
+  "Tom's Hardware DGX Spark GB10 deep-dive (101 TFLOPS BF16 / 207 FP8 measured, ~81% of dense peak): https://www.tomshardware.com/pc-components/gpus/nvidia-dgx-spark-review/2",
+  "GPU peak bandwidths (A100 80GB 2039 GB/s, H100 SXM 3350 GB/s, MI300X 5300 GB/s): https://www.thundercompute.com/blog/nvidia-a100-specs-full-guide ; https://www.runpod.io/articles/guides/nvidia-h100 ; https://gpuperhour.com/compare/mi300x-vs-h100",
+  "aryagxr CUDA LayerNorm worklog (RTX4050, 1024x1024: vectorized 0.056ms vs PyTorch 0.445ms ~7.9x, ~42x over naive): https://aryagxr.com/blogs/cuda-optimizing-layernorm"
+ ]
+}

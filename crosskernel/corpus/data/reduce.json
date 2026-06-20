@@ -1,0 +1,176 @@
+{
+ "kernel_type": "reduce",
+ "math": "Reference semantics = PyTorch ATen x.sum(dim). Row reduction over last dim of X in R^{MxN}: out[i] = sum_{j=0..N-1} X[i,j], out in R^M. General dim d: out has dim d removed (keepdim=False), out[...] = sum_{k=0..size(d)-1} X[...,k,...]. The true result is the real-number sum; the floating-point result is ORDER-DEPENDENT because FP addition is non-associative, so a correct kernel must match the reference WITHIN tolerance, not bit-exactly. ATen behavior the corpus must match: (1) reductions over fp16/bf16 ACCUMULATE IN FP32 internally then cast back (acc_type<half> = float); (2) the GPU uses a TREE / partial-sum order (per-block partials combined), so results legitimately differ from sequential CPU accumulation and from NumPy's pairwise sum (PyTorch issue #59489: same fp16 vector sums to CPU=4444.0, CUDA=4448.0, NumPy=4450.0). Repo oracle: reference.reduce_sum_ref(x,dim=-1) == x.sum(dim=-1); reference.reduce_max_ref == x.max(dim).values. Harness cost model (bench.py): flops_fn = M*N (N-1 ~ N adds per row); bytes_fn = (M*N + M)*sizeof(dtype) = read all inputs once + write M outputs. The op is bandwidth-bound: AI = (M*N flops)/((M*N+M)*bytes) ~ 1/sizeof(dtype) FLOP/byte (0.5 for fp16/bf16), far below every GPU ridge point (H100 ~295, GB10 ~458 FLOP/byte for fp16), so the achievable-performance metric is GB/s vs peak DRAM bandwidth.",
+ "reference_impls": [
+  {
+   "platform": "nvidia",
+   "source": "NVIDIA CUDA SDK -- Mark Harris, 'Optimizing Parallel Reduction in CUDA'",
+   "url": "https://developer.download.nvidia.com/assets/cuda/files/reduction.pdf",
+   "notes": "THE canonical 7-version tutorial and the reference design every reduce kernel is graded against. Progression on a G80 (86.4 GB/s peak): (1) interleaved addressing + divergent branch (tid%(2*s)==0) = 2.083 GB/s; (2) strided non-divergent index = 4.854 GB/s (2.33x, but shared-mem bank conflicts); (3) sequential addressing (reversed loop s=blockDim/2; tid<s) = conflict-free 9.741 GB/s (4.68x); (4) first-add-during-load (halve blocks, 2 loads+add) = 17.377 GB/s (8.34x); (5) unroll last warp (no __syncthreads when tid<32, volatile smem) = 31.289 GB/s; (6) completely unrolled via template<blockSize> = 43.996 GB/s; (7) multiple elements per thread (grid-stride while-loop, algorithm cascading) = 62.671 GB/s, and 73 GB/s on 32M ints = 85% of peak. Algorithmic gains 11.84x, code/unroll gains 2.54x, ~30x total. Brent's theorem: each thread should sum O(log n) elements; G80 best with 64-256 blocks of 128 threads, 1024-4096 elements/thread. Key takeaways encoded in the autokernel CUDA reference: avoid warp divergence, avoid bank conflicts (sequential addressing), keep memory coalesced, unroll, cascade work per thread."
+  },
+  {
+   "platform": "nvidia",
+   "source": "NVIDIA dev blog -- 'Faster Parallel Reductions on Kepler' (warp-shuffle recipe)",
+   "url": "https://developer.nvidia.com/blog/faster-parallel-reductions-kepler/",
+   "notes": "Modern shuffle-based recipe that supersedes shared-memory trees on Kepler+. warpReduceSum: for(offset=warpSize/2; offset>0; offset/=2) val += __shfl_down(val,offset). blockReduceSum: warp-reduce, lane0 writes to __shared__ shared[32], __syncthreads(), first warp reduces the 32 partials. Two-pass deviceReduce: threads=512, blocks=min((N+511)/512, 1024), grid-stride loop sums per-thread in registers, then deviceReduceKernel<<<1,1024>>> finishes. Shuffle 'replaces a multi-instruction shared-memory sequence with a single instruction, increasing effective bandwidth and decreasing latency' and removes __syncthreads. Guidance: use a SMALL multiple of #SMs worth of blocks (cap ~1024), NOT one block per element. This is exactly the design in autokernel/kernels/cuda/reduce.py (warp_reduce_sum 5-step shuffle, 32-slot smem, BLOCK_SIZE=256, one block per row)."
+  },
+  {
+   "platform": "nvidia",
+   "source": "CUB cub::DeviceReduce::Sum (CUDA Core Compute Libraries / CCCL)",
+   "url": "https://nvidia.github.io/cccl/cub/api/structcub_1_1DeviceReduce.html",
+   "notes": "Production device-wide reduction; the performance ceiling to beat. cub::DeviceReduce::Sum is competitive with hand-tuned kernels and 'achieves 94% of theoretical memory bandwidth' (879 GB/s on RTX 3090-class, vs custom warp-shuffle 817 GB/s and Thrust 743 GB/s per Vardanian benchmark). Uses decoupled look-back / two-pass tiled reduction. Thrust thrust::reduce / transform_reduce wraps CUB but is slower."
+  },
+  {
+   "platform": "nvidia",
+   "source": "Triton fused-softmax tutorial (tl.sum / tl.max reductions)",
+   "url": "https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html",
+   "notes": "Canonical portable reduction: one program per row, BLOCK_SIZE = triton.next_power_of_2(n_cols), tl.load with mask=col<N other=0.0, accumulate, tl.sum(acc,axis=0). tl.sum/tl.max use a hierarchical warp-local->block-wide reduction internally. Heuristics: num_warps=8; num_stages=4 if SRAM>200KB else 2; persistent kernel processes multiple rows. This is exactly the structure of autokernel/kernels/reduce.py. Tutorial bench (M=4096): Triton ~514 GB/s (N=256) rising to ~1445 GB/s (N~12.5k); naive ~200-376 GB/s; 'Triton is 4x faster than the Torch JIT' (fusion). For pure reduce, Triton plateaus ~870-900 GB/s for N>~1024."
+  },
+  {
+   "platform": "nvidia",
+   "source": "CUTLASS / CuTe -- epilogue reductions & Epilogue Visitor Trees (EVT)",
+   "url": "https://github.com/NVIDIA/cutlass",
+   "notes": "For FUSED reductions inside a GEMM epilogue (layernorm/rmsnorm/bias reduce, row/col-sum of the output) rather than standalone. EVT lets you express reduction-type epilogues (k is the GEMM reduction mode); CuTe provides cute::reduce tensor algorithms. Relevant when the autokernel reduce is fused after a matmul."
+  },
+  {
+   "platform": "nvidia",
+   "source": "Liger-Kernel (LinkedIn) -- Triton kernels with fused reductions",
+   "url": "https://github.com/linkedin/Liger-Kernel",
+   "notes": "Production fused-reduction kernels (RMSNorm, CrossEntropy, FusedLinearCrossEntropy) that hide a sum/logsumexp reduction. Reports +20% multi-GPU training throughput and -60% memory via fusion/chunking/in-place; computation is EXACT (no approximation), validated by unit + convergence tests. Good reference for fp32-accumulate + online (chunked) reduction patterns."
+  },
+  {
+   "platform": "amd",
+   "source": "AMD rocPRIM / hipCUB DeviceReduce (ROCm)",
+   "url": "https://rocm.docs.amd.com/en/latest/how-to/rocm-for-ai/inference-optimization/optimizing-with-composable-kernel.html",
+   "notes": "hipCUB::DeviceReduce::Sum is the CUB-API-compatible device reduction (backed by rocPRIM); a CUDA reduce auto-hipifies to it. MI300X: wavefront=64 (so the warp-shuffle cascade is 6 steps: offsets 32,16,8,4,2,1 via __shfl_down), 304 CUs across 8 XCDs, 64KB LDS/CU. Memory-bound guidance: 'vectorize memory access' -> ensure global_load_dwordx4 (128-bit) loads in the loop; use _b128 LDS ops; tune occupancy with waves_per_eu. Composable Kernel (CK) provides device reduce primitives for fused INT8/bf16 ops."
+  },
+  {
+   "platform": "amd",
+   "source": "AMD AOTriton / Triton-ROCm",
+   "url": "https://github.com/ROCm/aotriton",
+   "notes": "The same Triton reduce kernel (tl.sum) runs on MI300X via the ROCm Triton backend; occupancy formula differs for CDNA (waves per EU, 64-wide). Same source as the NVIDIA Triton path -> single portable reduce kernel covers both vendors."
+  },
+  {
+   "platform": "intel",
+   "source": "oneDNN reduction primitive (ReduceSum/ReduceMean) + oneMKL",
+   "url": "https://www.intel.com/content/www/us/en/docs/onednn/developer-guide-reference/2025-2/reducesum.html",
+   "notes": "Intel's library reduction for CPU and Xe GPU (single cross-platform API). dnnl::reduction with algorithm=reduction_sum; bf16/fp16 inputs accumulate in fp32. On Xe-HPC (PVC) sub-group width is 16 (shuffle cascade 4 steps), uses SLM not a SMEM analog. XeTLA provides tile-level reductions for fused kernels."
+  },
+  {
+   "platform": "cpu",
+   "source": "NumPy pairwise summation (np.sum) + Eigen/oneDNN/Inductor",
+   "url": "https://numpy.org/doc/2.3/reference/generated/numpy.sum.html",
+   "notes": "CPU ground-truth reference for accuracy. NumPy uses PARTIAL PAIRWISE summation along the fast (contiguous) axis: worst-case error O(eps*log n) vs naive O(eps*n) (Wikipedia: Pairwise summation). Result order-dependence is documented (numpy issue #7368). Eigen reduces via SIMD tree (redux); oneDNN reduction and torch.compile/Inductor emit vectorized (AVX-512/SVE2) horizontal sums with fp32 accumulation. Kahan/compensated summation (error O(eps)) is the gold standard when exactness matters but costs ~2-4x."
+  },
+  {
+   "platform": "portable",
+   "source": "KernelBench (Stanford) -- reduction reference for LLM kernel generation",
+   "url": "https://scalingintelligence.stanford.edu/blogs/kernelbench/",
+   "notes": "Level-1 'reductions' tasks give a torch.sum(dim) PyTorch nn.Module reference; the model must emit a functionally-equivalent faster kernel. Scored by fast_p = fraction correct AND >= p x faster than the PyTorch baseline (eager torch.sum is the baseline to beat). Directly analogous to autokernel's reduce harness."
+  }
+ ],
+ "perf_baselines": [
+  {
+   "hardware": "G80 (8800 GTX, 86.4 GB/s peak)",
+   "metric": "GB/s, optimization ladder on 4M (2^22) ints",
+   "value": "K1 2.083 -> K2 4.854 -> K3 9.741 -> K4 17.377 -> K5 31.289 -> K6 43.996 -> K7 62.671 GB/s; 73 GB/s (85% peak) on 32M; ~30x total speedup",
+   "source": "Mark Harris, Optimizing Parallel Reduction in CUDA (NVIDIA), https://developer.download.nvidia.com/assets/cuda/files/reduction.pdf"
+  },
+  {
+   "hardware": "RTX 3090-class (~936 GB/s peak)",
+   "metric": "GB/s and % of peak, sum reduction",
+   "value": "CUB DeviceReduce::Sum 879 GB/s = 94% of peak; custom warp-shuffle 817 GB/s; Thrust 743 GB/s",
+   "source": "A. Vardanian, 'Crushing CPUs with 879 GB/s Reductions in CUDA', https://ashvardanian.com/posts/cuda-parallel-reductions/"
+  },
+  {
+   "hardware": "A100-SXM (2039 GB/s peak)",
+   "metric": "GB/s, fused reduce (softmax) Triton",
+   "value": "Triton tl.sum-based softmax ~1.4-1.5 TB/s at large N (~70% peak); pure reduce plateaus ~870-900 GB/s mid-size; STREAM triad typically 80-90% of 2.039 TB/s",
+   "source": "Triton fused-softmax tutorial, https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html"
+  },
+  {
+   "hardware": "H100-SXM (3352 GB/s peak HBM3)",
+   "metric": "achievable DRAM bandwidth (STREAM/BabelStream-class)",
+   "value": "~3.35 TB/s theoretical; bandwidth-bound kernels realistically 2.7-3.0 TB/s (~80-90% peak); reduce is bandwidth-bound so this is the ceiling",
+   "source": "LMSYS/Hopper datasheet; FlashAttention-3 PyTorch blog, https://pytorch.org/blog/flashattention-3/"
+  },
+  {
+   "hardware": "AMD MI300X (5.3 TB/s peak HBM3)",
+   "metric": "measured DRAM bandwidth, BabelStream",
+   "value": "~4.3 TB/s = 81% of 5.3 TB/s peak; a well-tuned hipCUB/Triton reduce tracks this (memory-bound)",
+   "source": "AMD MI300X GPU Performance Analysis (arXiv 2510.27583); Dell Infohub microbenchmarking"
+  },
+  {
+   "hardware": "CPU (DDR4 dual-channel ~90 GB/s ceiling)",
+   "metric": "GB/s, sum reduction (single->many core)",
+   "value": "STL serial 5.2-5.3 GB/s; AVX2 1-core 17-22 GB/s (10.9 with Kahan); OpenMP/oneTBB par_unseq 80-89 GB/s (~100% of practical DDR4 BW)",
+   "source": "A. Vardanian ParallelReductionsBenchmark, https://github.com/ashvardanian/ParallelReductionsBenchmark"
+  },
+  {
+   "hardware": "FlashAttention-2 (fused softmax-reduce, A100/H100)",
+   "metric": "TFLOPS & speedup vs PyTorch (illustrates fused-reduction payoff)",
+   "value": "A100 up to 225 TFLOPS (72% MFU); seq2048 hd128 fwd 187 TFLOPS vs PyTorch 60 (3.1x); H100 fp16 fwd ~350 TFLOPS; up to 10x vs vanilla PyTorch attention",
+   "source": "FlashAttention-2 paper/blog, https://hazyresearch.stanford.edu/blog/2023-07-17-flash2"
+  },
+  {
+   "hardware": "NVIDIA GB10 (DGX Spark, 273 GB/s LPDDR5X peak)",
+   "metric": "bandwidth-derived utilization proxy (no direct STREAM published)",
+   "value": "32B dense LLM decode 10.7 t/s vs 15 t/s bandwidth ceiling = ~71% of peak BW achieved in a real memory-bound workload; reduce should reach ~85-90% (~230-245 GB/s) when well-tuned",
+   "source": "DandinPower/llama.cpp_bench DGX Spark report, https://github.com/DandinPower/llama.cpp_bench/blob/main/dgx_spark/report.md"
+  }
+ ],
+ "correctness": {
+  "dtype_tolerances": "Harness (bench.py KERNEL_CONFIGS['reduce']) uses: fp16 atol=1e-2 rtol=1e-2; bf16 atol=1e-1 rtol=5e-2 (looser because bf16 has 8 mantissa bits => ~7.8e-3 relative step, and accumulating thousands of terms amplifies it). For reference, PyTorch torch.testing.assert_close dtype defaults: fp16 rtol=1e-3 atol=1e-5; bf16 rtol=1.6e-2 atol=1e-5; fp32 rtol=1.3e-6 atol=1e-5; fp64 rtol=1e-5 atol=1e-8. torch.allclose global default rtol=1e-5 atol=1e-8 (fp32-oriented; too tight for fp16/bf16 reductions). Practical kernel-gen tolerance for a length-N row sum: error ~ O(N) * eps_acc; with fp32 accumulation eps~6e-8 the fp32-accumulated result is essentially exact and the dominant error is the final cast back to fp16/bf16 (one rounding). Without fp32 accumulation, fp16 sums of N>~2048 random N(0,1) values routinely exceed atol=1e-2 -> the harness will FAIL a naive fp16-accumulate kernel.",
+  "numerical_stability": "(1) ALWAYS accumulate in fp32 even for fp16/bf16 inputs (acc_type<half>=float) -- matches ATen and is implemented in both repo kernels (Triton acc=tl.zeros(...,tl.float32); CUDA local_sum is float via __half2float). Cuts error from O(eps_fp16 * N) to O(eps_fp32 * N + one cast). For very large N or fp32 sums of fp32, escalate to fp64 accumulation or compensated/Kahan summation (error O(eps), ~2-4x cost) -- this is what np.sum (pairwise, O(eps*log n)) and Kahan do. (2) Tree / pairwise reduction order (the warp-shuffle cascade and partial-sum-per-block scheme) is itself a variance-reducing summation order vs sequential -- error O(eps*log N) like NumPy pairwise. (3) For reduce_MAX / softmax-style reductions use the max-subtraction (online softmax) trick to avoid exp overflow; for variance/mean use Welford's one-pass algorithm (subtracted terms are same-order => avoids catastrophic cancellation that gives negative variance). (4) reduce results are inherently order-dependent (FP non-associative), so the spec is match-within-tolerance, never bit-exact; CPU vs CUDA vs NumPy legitimately differ (PyTorch issue #59489).",
+  "edge_cases": [
+   "Non-power-of-2 reduce length N (e.g. harness edge_4097 = 4096x4097, edge_1023 = 1023x1024): the tl.load mask col<N other=0.0 (Triton) and the grid-stride `for i=tid; i<N; i+=BLOCK` loop (CUDA) MUST be present; the classic Harris tree reduction assumes a power-of-2 block and silently drops or double-counts tail elements otherwise.",
+   "M not a multiple of grid/block (edge_1023): launching one program/block per row is safe; a flattened grid-stride over M*N must guard the final partial block (out-of-bounds reads).",
+   "fp16 OVERFLOW: max fp16 = 65504. Summing many positive fp16 values overflows to +inf if accumulated in fp16 -> fp32 accumulation is mandatory. torch.mean(cpu)=sum/numel overflows on fp16 (PyTorch issue #91597) -- same trap for reduce-then-divide.",
+   "fp16/bf16 UNDERFLOW & swamping: adding tiny values to a large running sum loses them (a += b where b < a*eps is a no-op); pairwise/tree order mitigates, fp32 accumulation largely fixes.",
+   "Near-zero CANCELLATION: summing mixed-sign values whose true sum ~ 0 gives huge relative error; rtol-only checks falsely fail (need atol too -- harness includes atol). randn inputs (mean 0) make the row-sum small in magnitude -> relative error blows up, which is why bf16 atol is set to 1e-1.",
+   "Empty reduction (N=0): sum should be 0 (additive identity); max is undefined/-inf -- guard explicitly.",
+   "Single-element reduction (N=1): output must equal input cast, no accumulation rounding.",
+   "Strided / non-contiguous reduce dim (general-dim path): must permute reduce-dim-to-last + .contiguous() or stride correctly, else wrong elements summed (handled in both repo kernels).",
+   "Cross-block accumulation via atomicAdd in fp16/bf16 is non-deterministic AND lossy -- prefer fp32 atomics or a second reduction-kernel pass (kernel launch = global sync, Harris)."
+  ]
+ },
+ "optimization_knobs": [
+  "NVIDIA (sm_80/90/121, warp=32): hierarchical reduction -- thread-local grid-stride accumulate in fp32 registers -> warpReduceSum via __shfl_down_sync(0xffffffff, val, offset) for offset 16,8,4,2,1 (5 steps, no __syncthreads, no shared mem) -> 32-slot __shared__ for inter-warp -> first warp finishes. BLOCK_SIZE 128-512 (256 in repo CUDA kernel). One block per row for row-reduce; for full reduce use #blocks = small multiple of #SMs capped ~1024 (NOT 1 per element) + algorithm cascading (each thread sums 1024-4096 elements, Brent's theorem). Vectorize loads: float4/half2 / __ldg for coalescing. Cross-block: 2nd kernel pass (kernel launch=global sync) preferred over atomicAdd. Unroll the tree with templates/#pragma unroll. fp32 accumulation always.",
+  "NVIDIA GB10 specifics: 48 SMs (sm_121), 273 GB/s LPDDR5X, 228KB smem/SM. Memory-bound => maximize occupancy & coalesced 128-bit loads; saturate all 48 SMs (grid >= a few hundred blocks); fp32 accumulate; expect ~85-90% BW. Tensor cores irrelevant (no matmul in a pure reduce).",
+  "AMD (CDNA3/4 MI300X/MI350X, wavefront=64): same recipe but shuffle cascade is 6 steps (offsets 32,16,8,4,2,1 via __shfl_down / __builtin_amdgcn_ds_swizzle / DPP). 304 CUs (MI300X), 64KB LDS/CU. CRITICAL: vectorize to global_load_dwordx4 (128-bit) in the loop and use _b128 LDS ops; tune occupancy via waves_per_eu. A CUDA reduce auto-hipifies; or use hipCUB::DeviceReduce::Sum. ~81% of 5.3 TB/s achievable.",
+  "Intel (Xe-HPC PVC, sub-group=16): shuffle via sub_group_reduce_add / shuffle-down (4 steps), SLM for cross-sub-group, no SMEM analog (uses registers/SLM). DPAS not used. Prefer oneDNN dnnl::reduction or XeTLA tile reduce; fp32 accumulate.",
+  "CPU (AVX-512 / SVE2 / NEON): horizontal SIMD reduction -- accumulate into multiple independent vector accumulators (break the serial dependency chain, ~4-8 partial sums) then a final horizontal add (_mm512_reduce_add_ps / svaddv). #pragma omp simd reduction(+:s) + multi-thread (OpenMP/oneTBB par_unseq) to saturate all channels. fp32 (or fp64/Kahan) accumulation. Memory-bound at DDR/LPDDR bandwidth (~80-90 GB/s DDR4, more on DDR5/Grace).",
+  "Portable Triton: BLOCK_SIZE = next_power_of_2(min(N, cap)); tl.load(..., mask=cols<N, other=0.0).to(tl.float32); accumulate; tl.sum(acc, axis=0). num_warps 4-8 (8 typical); num_stages 2 (or 4 if SRAM>200KB) for software pipelining; one program per output row; @triton.autotune over BLOCK_SIZE/num_warps. Same kernel runs on NVIDIA+AMD+Intel.",
+  "Fusion: a reduce rarely runs alone -- fuse it into the producer (softmax max+sum, layernorm/rmsnorm mean+var via Welford, cross-entropy logsumexp, GEMM row/col-sum epilogue via CUTLASS EVT). Fusion eliminates an extra full read/write of the tensor (the Liger-Kernel +20%/-60% pattern)."
+ ],
+ "canonical_shapes": [
+  "autokernel harness (bench.py): small 1024x1024, medium 4096x4096, large 8192x8192, wide 1024x32768 (long reduction dim); edge_1023 1023x1024 (M non-pow2), edge_4097 4096x4097 (N non-pow2). Reduce over last dim, fp16 & bf16.",
+  "Mark Harris reference benchmark: full reduce-to-scalar of 1D arrays of 2^17..2^25 elements; headline numbers at 4M (2^22) and 32M ints.",
+  "Vardanian benchmark: ~1 GB to multi-GB 1D float/double arrays (memory-bandwidth regime).",
+  "Transformer-shaped rows (the practical case): N in {2048, 4096, 8192, 32768, 50257, 128256} (hidden dims / vocab sizes) reduced per token; M = batch*seqlen (e.g. 4096, 16384).",
+  "STREAM/BabelStream sizing for the pure-bandwidth ceiling: arrays >> LLC (hundreds of MB) so DRAM bandwidth, not cache, dominates."
+ ],
+ "numerical_stability": "online softmax (max-subtraction) for max/softmax reductions; Welford one-pass for mean/variance (avoids catastrophic cancellation); fp32 accumulation for fp16/bf16 inputs (mandatory, matches ATen acc_type); pairwise/tree reduction order (warp-shuffle cascade) gives O(eps*log n) error like NumPy; Kahan/compensated summation (O(eps)) or fp64 accumulation when exactness required; avoid fp16-accumulate (overflow >65504, swamping, PyTorch issue #91597)",
+ "gb10_target": "Best estimate for a well-tuned row-wise fp16 sum-reduce on the GB10: ~230-245 GB/s sustained = ~85-90% of the 273 GB/s LPDDR5X peak. Reasoning: (1) reduce is strictly memory-bound -- AI ~0.5 FLOP/byte for fp16, vs the GB10 ridge point ~458 FLOP/byte (125 TFLOPS fp16 / 273 GB/s), so performance == achieved DRAM bandwidth and tensor cores are irrelevant. (2) Empirical anchors: Harris hit 85% of peak on G80, CUB hits 94% on discrete HBM, MI300X BabelStream hits 81% of 5.3 TB/s; LPDDR5X on the GB10 is a unified 256-bit bus shared with a 20-core Grace CPU, so realistic kernel efficiency sits at the lower end ~85-90%. A real memory-bound workload (32B LLM decode) already achieves ~71% of the bandwidth-derived ceiling (10.7/15 t/s) including overheads, and a tight streaming reduce (pure coalesced reads, no KV/weight reuse pathologies) should comfortably exceed that toward 85-90%. (3) Concrete latencies at ~240 GB/s for harness shapes (bytes = M*N*2 read + M*2 write): 1024x1024 fp16 = 2.1 MB -> ~9 us; 4096x4096 = 33.6 MB -> ~140 us; 8192x8192 = 134 MB -> ~560 us; 1024x32768 wide = 67 MB -> ~280 us. (4) Practical recipe to hit it on 48 SMs: one block (128-256 threads) per row for these M (>=1024 rows saturates 48 SMs), grid-stride 128-bit (half2/float4) coalesced loads, fp32 accumulation, 5-step __shfl_down_sync warp reduction + 32-slot smem, no atomics. Upside: if the part is clocked at 9.4 Gbps (300 GB/s, per Hot Chips) the same kernel scales to ~260-270 GB/s. Downside risks: very small M (<48 rows) underfills the 48 SMs; tiny N (<256) is launch/latency-bound and won't reach peak BW.",
+ "sources": [
+  "Mark Harris, 'Optimizing Parallel Reduction in CUDA' (NVIDIA) -- https://developer.download.nvidia.com/assets/cuda/files/reduction.pdf -- the 7-version ladder, G80 86.4 GB/s peak, K1..K7 2.083->62.671 GB/s, 73 GB/s/85% on 32M, Brent's theorem, bank-conflict/divergence/coalescing rules",
+  "NVIDIA dev blog, 'Faster Parallel Reductions on Kepler' -- https://developer.nvidia.com/blog/faster-parallel-reductions-kepler/ -- warpReduceSum/blockReduceSum/__shfl_down recipe, blocks=min(...,1024), shuffle vs shared-mem",
+  "CUB cub::DeviceReduce -- https://nvidia.github.io/cccl/cub/api/structcub_1_1DeviceReduce.html",
+  "A. Vardanian, 'Crushing CPUs with 879 GB/s Reductions in CUDA' -- https://ashvardanian.com/posts/cuda-parallel-reductions/ -- CUB 879 GB/s=94% peak, warp-shuffle 817, Thrust 743; CPU AVX2 17-22 GB/s, Kahan 10.9, OpenMP/oneTBB 80-89 GB/s",
+  "A. Vardanian ParallelReductionsBenchmark -- https://github.com/ashvardanian/ParallelReductionsBenchmark",
+  "Triton fused-softmax tutorial -- https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html -- tl.sum/tl.max, next_power_of_2, num_warps=8, num_stages, ~514->1445 GB/s",
+  "NVIDIA CUTLASS / Epilogue Visitor Trees -- https://github.com/NVIDIA/cutlass ; Colfax EVT -- https://research.colfax-intl.com/epilogue_visitor_tree/",
+  "Liger-Kernel -- https://github.com/linkedin/Liger-Kernel and paper https://arxiv.org/html/2410.10989v2 -- +20% throughput, -60% memory, exact fused reductions",
+  "AMD MI300X workload optimization (ROCm) -- https://rocm.docs.amd.com/en/latest/how-to/rocm-for-ai/inference-optimization/workload.html -- 5.3 TB/s, 304 CU, 64KB LDS, wavefront 64, global_load_dwordx4",
+  "AMD MI300X GPU Performance Analysis -- https://arxiv.org/pdf/2510.27583 -- BabelStream ~4.3 TB/s = 81% of 5.3 TB/s peak",
+  "oneDNN reduction (ReduceSum) -- https://www.intel.com/content/www/us/en/docs/onednn/developer-guide-reference/2025-2/reducesum.html",
+  "NumPy np.sum / Pairwise summation -- https://numpy.org/doc/2.3/reference/generated/numpy.sum.html and https://en.wikipedia.org/wiki/Pairwise_summation -- partial pairwise O(eps*log n) vs naive O(eps*n); order-dependence issue #7368",
+  "PyTorch numerical accuracy & fp16 sum issues -- torch.sum fp16 CPU/CUDA/NumPy divergence https://github.com/pytorch/pytorch/issues/59489 ; torch.mean fp16 overflow https://github.com/pytorch/pytorch/issues/91597 ; fp32 accumulation RFC https://github.com/pytorch/pytorch/issues/97068",
+  "PyTorch torch.testing.assert_close / allclose tolerances -- https://docs.pytorch.org/docs/2.12/generated/torch.allclose.html (fp16 1e-3/1e-3, bf16 1.6e-2, fp32 1.3e-6/1e-5; allclose default 1e-5/1e-8)",
+  "Welford's algorithm (numerically stable online variance) -- https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance and LayerNorm GPU use https://fleetwood.dev/posts/layernorm-as-fast-as-possible",
+  "FlashAttention-2 (fused softmax-reduce speedups) -- https://hazyresearch.stanford.edu/blog/2023-07-17-flash2 and https://tridao.me/publications/flash2/flash2.pdf -- A100 225 TFLOPS/72% MFU, 3.1x vs PyTorch, up to 10x; FA-3 https://pytorch.org/blog/flashattention-3/",
+  "KernelBench -- https://scalingintelligence.stanford.edu/blogs/kernelbench/ and https://arxiv.org/abs/2502.10517 -- Level-1 reductions, fast_p metric vs torch baseline",
+  "NVIDIA GB10 / DGX Spark bandwidth -- https://www.chiplog.io/p/analysis-of-nvidia-dgx-sparks-gb10 (273 GB/s, 256-bit, 8.533 Gbps LPDDR5X, up to 9.4 Gbps/300 GB/s) ; LMSYS review https://www.lmsys.org/blog/2025-10-13-nvidia-dgx-spark/ ; llama.cpp bench https://github.com/DandinPower/llama.cpp_bench/blob/main/dgx_spark/report.md (32B decode 10.7/15 t/s ~71% BW ceiling)",
+  "autokernel repo references: kernels/reduce.py (Triton, fp32 accumulate, next_power_of_2), kernels/cuda/reduce.py (warp-shuffle 5-step + 32-slot smem, BLOCK_SIZE=256), reference.py reduce_sum_ref/reduce_max_ref, bench.py KERNEL_CONFIGS['reduce'] (shapes + tolerances fp16 1e-2/1e-2, bf16 1e-1/5e-2), crosskernel/targets.py (GB10 spec: 48 SM, 273 GB/s, 125 TFLOPS fp16)"
+ ]
+}

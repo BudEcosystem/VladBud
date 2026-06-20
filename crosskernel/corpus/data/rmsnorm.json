@@ -1,0 +1,208 @@
+{
+ "kernel_type": "rmsnorm",
+ "math": "RMS normalization over the last dimension (LLaMA/T5 style). For an input row x \u2208 R^N with learnable gain weight g \u2208 R^N and epsilon eps:\n\n  RMS(x) = sqrt( (1/N) * \u03a3_{i=0..N-1} x_i^2  +  eps )\n  y_i = (x_i / RMS(x)) * g_i        equivalently   y_i = x_i * rsqrt(mean(x^2)+eps) * g_i\n\nDiffers from LayerNorm: NO mean subtraction (no re-centering) and NO bias. Statistic is taken over the last D dims given by normalized_shape (D=1, the N/hidden dim, in the standard 2D [M,N] case). Reference paper: Zhang & Sennrich, \"Root Mean Square Layer Normalization\" (NeurIPS 2019).\n\nEPSILON PLACEMENT (matters): eps is added INSIDE the sqrt, to the mean-square (PyTorch torch.nn.RMSNorm, LLaMA, vLLM, FlashInfer all do this). A few non-canonical impls add eps to RMS outside the sqrt \u2014 that is WRONG vs the reference. PyTorch eps default = torch.finfo(x.dtype).eps (e.g. ~9.77e-4 for bf16, ~9.77e-4... actually 2^-24\u22485.96e-8 for fp32, 2^-11\u22484.88e-4 for fp16, 2^-8\u22483.9e-3 for bf16). LLaMA/HF use a fixed eps, commonly 1e-6 (Llama-2) or 1e-5 (Llama-3); the local KernelBud reference.py and kernels use eps=1e-6.\n\nEXACT PyTorch/ATen reference semantics (this is the oracle to match):\n  PyTorch torch.nn.functional.rms_norm:  y = x * rsqrt(mean(x^2, dim=last, keepdim) + eps) * weight, statistics computed in the input dtype's promoted compute type.\n  HF transformers LlamaRMSNorm.forward (the de-facto LLM oracle):\n      input_dtype = x.dtype\n      x = x.to(torch.float32)\n      variance = x.pow(2).mean(-1, keepdim=True)     # fp32\n      x = x * torch.rsqrt(variance + eps)            # fp32\n      return self.weight * x.to(input_dtype)         # cast to half FIRST, then * weight\n  Original Meta LLaMA model.py: output = self._norm(x.float()).type_as(x); return output * self.weight  (same cast-then-weight ordering; eps default 1e-6).\n\n  CRITICAL: the order \"cast-to-half THEN multiply by weight\" (HF/LLaMA) vs \"multiply by weight in fp32 THEN cast\" (vLLM, TransformerEngine, Apex) gives numerically DIFFERENT bf16/fp16 results \u2014 see correctness/edge_cases. The KernelBud local reference (reference.py rmsnorm_ref) does rms=sqrt(mean(x^2)+eps); (x/rms)*weight ENTIRELY in the input dtype (no fp32 upcast), which is a third, looser variant \u2014 generated kernels are checked against THAT with atol/rtol = 1e-2 (fp16) and 1e-1/5e-2 (bf16) per bench.py.\n\nGEMMA VARIANT (document, distinct semantic): out_i = (x_i / RMS(x)) * (1 + g_i), i.e. weight is zero-centered (unit offset). FlashInfer exposes this as gemma_rmsnorm. Do NOT apply the +1 for LLaMA-style RMSNorm.\n\nFLOP/byte accounting used by the harness (bench.py): flops = 6*M*N (square, sum/mean, rsqrt, mul, scale \u2248 a few flops/elt); bytes = (2*M*N + N)*elem_size (read x + write y + read weight). RMSNorm is strongly MEMORY-BANDWIDTH-BOUND: arithmetic intensity \u2248 3 flop/byte, far below any modern GPU's machine balance, so GB/s (not TFLOPS) is the figure of merit.",
+ "reference_impls": [
+  {
+   "platform": "portable",
+   "source": "PyTorch ATen / torch.nn.RMSNorm + torch.nn.functional.rms_norm",
+   "notes": "Canonical oracle. y = x*rsqrt(mean(x^2,last,keepdim)+eps)*weight, eps default = finfo(dtype).eps. As of 2026 PyTorch eager still largely composes this from aten ops (mul/mean/rsqrt/mul) rather than a single fused CUDA kernel in many paths; pytorch issue #157345 reports nn.RMSNorm SLOWER than nn.LayerNorm because LayerNorm has a dedicated fused kernel while RMSNorm did not. torch.compile/Inductor fuses it into one Triton kernel.",
+   "url": "https://docs.pytorch.org/docs/2.9/generated/torch.nn.RMSNorm.html"
+  },
+  {
+   "platform": "portable",
+   "source": "Meta LLaMA model.py RMSNorm (reference LLM impl)",
+   "notes": "_norm(x)=x*torch.rsqrt(x.pow(2).mean(-1,keepdim=True)+eps); forward: _norm(x.float()).type_as(x)*weight. eps=1e-6. fp32 stats, cast back to input dtype, then weight multiply.",
+   "url": "https://github.com/meta-llama/llama/blob/main/llama/model.py"
+  },
+  {
+   "platform": "portable",
+   "source": "HuggingFace transformers LlamaRMSNorm (modeling_llama.py)",
+   "notes": "De-facto inference oracle. fp32 variance, hidden*rsqrt(var+eps), return self.weight * hidden.to(input_dtype). Cast-then-weight ordering; eps=variance_epsilon (1e-5 Llama-3, 1e-6 Llama-2). Known dtype bug class (issue #30236) when weight is fp32.",
+   "url": "https://github.com/huggingface/transformers/blob/main/src/transformers/models/llama/modeling_llama.py"
+  },
+  {
+   "platform": "portable",
+   "source": "OpenAI Triton tutorial 05-layer-norm (LayerNorm; RMSNorm is the same minus mean-subtract)",
+   "notes": "Reference fused-norm pattern: one program per row; load row to tl.float32; accumulate in fp32; BLOCK_SIZE = min(MAX_FUSED_SIZE, next_power_of_2(N)) where MAX_FUSED_SIZE = 65536//elem_size (<64KB/row constraint); num_warps = min(max(BLOCK_SIZE//256,1),8). Backward uses locks + GROUP_SIZE_M partial reduction buffers + a second reduction kernel. Reports ~962 GB/s Triton vs ~587 GB/s PyTorch (fwd+bwd, fp16, M=4096, N=15360) on the tutorial GPU.",
+   "url": "https://triton-lang.org/main/getting-started/tutorials/05-layer-norm.html"
+  },
+  {
+   "platform": "portable",
+   "source": "Liger-Kernel LigerRMSNorm (Triton)",
+   "notes": "Production LLM-training kernel. Fuses normalize+scale into one Triton kernel; computes mean-square in fp32; CACHES 1/rms per row for the backward pass to avoid recompute. ~7x speedup, ~3x peak-memory reduction per-op at hidden=16384 on A100-80GB. Supports a casting_mode to match either Llama (cast-then-weight) or Gemma ((1+w)) semantics exactly.",
+   "url": "https://github.com/linkedin/Liger-Kernel"
+  },
+  {
+   "platform": "nvidia",
+   "source": "vLLM rms_norm_kernel / fused_add_rms_norm_kernel (csrc/libtorch_stable/layernorm_kernels.cu)",
+   "notes": "Canonical high-perf inference CUDA kernel. One block per token; templated <scalar_t,VEC_SIZE,NUM_DIMS,HasWeight>; vectorized vec_n_t loads; sum-of-squares accumulated in FLOAT even for half/bf16 (float x=static_cast<float>(val); variance+=x*x); cub::BlockReduce<float,1024> for the row reduction; s_variance = rsqrtf(variance/hidden_size + epsilon); output dst = static_cast<scalar_t>(x * s_variance * w) \u2014 weight multiply done in fp32 THEN cast (differs from HF). fused_add_rms_norm also adds residual in-place. CPU variant at csrc/cpu/layernorm.cpp.",
+   "url": "https://github.com/vllm-project/vllm/blob/main/csrc/libtorch_stable/layernorm_kernels.cu"
+  },
+  {
+   "platform": "nvidia",
+   "source": "FlashInfer flashinfer.norm.rmsnorm / fused_add_rmsnorm / gemma_rmsnorm",
+   "notes": "out[i]=(input[i]/RMS(input))*weight[i]; default eps=1e-6; supports 2D (B,H) and 3D (B,heads,H). gemma_rmsnorm uses (weight+1). fp32 internal accumulation. Used as a fast-path inside vLLM/SGLang.",
+   "url": "https://docs.flashinfer.ai/api/norm.html"
+  },
+  {
+   "platform": "nvidia",
+   "source": "NVIDIA cuDNN frontend Normalizations (LayerNorm/RMSNorm) + fused CUTE DSL Blackwell SM100 kernel",
+   "notes": "cuDNN exposes RMSNorm as a graph op (NormFwd/NormBwd, mode RMS) with optional elementwise affine and FP8 output on Ada+; SM100+ has a fused CuTe-DSL kernel doing RMSNorm + block-diagonal Hadamard (block 16) + per-CTA amax. This is the vendor-library reference on NVIDIA.",
+   "url": "https://docs.nvidia.com/deeplearning/cudnn/v1.9.0/operations/Normalizations.html"
+  },
+  {
+   "platform": "nvidia",
+   "source": "NVIDIA Apex FusedRMSNorm (apex.normalization) / TransformerEngine RMSNorm",
+   "notes": "CUDA fused RMSNorm with fp32 accumulation; weight multiply in fp32 then cast (matches vLLM, NOT HF). TE issue #1132 and Apex #1652 document the resulting bf16 numeric mismatch vs HF and the requirement to accumulate variance in fp32.",
+   "url": "https://github.com/NVIDIA/apex/issues/1652"
+  },
+  {
+   "platform": "nvidia",
+   "source": "CUTLASS / CuTe-DSL RMSNorm example (community + cuDNN SM100 kernel above)",
+   "notes": "CuTe-DSL pattern: dynamically allocate the row in shared memory, reduce across the hidden dim, fp32 accumulate; launch one CTA per row. Demonstrated in CuTeDSL reduction tutorials; the production form is the cuDNN SM100 fused kernel.",
+   "url": "https://veitner.bearblog.dev/simple-reduction-in-cutedsl/"
+  },
+  {
+   "platform": "amd",
+   "source": "AMD AITER / Composable Kernel layernorm2d + RMSNorm (ROCm)",
+   "notes": "CK provides device_normalization/layernorm2d templates (tiling + warp/block reductions, fp32 accumulate) reused for RMSNorm; AITER packages the production rms_norm/fused_add_rms_norm CUDA-equivalent (HIP) kernels for vLLM/SGLang on MI300X/MI355X (CDNA3/CDNA4). hipBLASLt/MIOpen do not own RMSNorm; CK/AITER do.",
+   "url": "https://rocm.docs.amd.com/en/latest/how-to/rocm-for-ai/inference-optimization/optimizing-with-composable-kernel.html"
+  },
+  {
+   "platform": "amd",
+   "source": "AOTriton / ROCm Triton RMSNorm (rocm-kernels skill)",
+   "notes": "Same Triton RMSNorm source as NVIDIA, retuned for AMD (BLOCK_SIZE, num_warps, waves) and run via the ROCm Triton backend. Benchmarked on MI355X and R9700 (see perf_baselines).",
+   "url": "https://mcpservers.org/agent-skills/huggingface/rocm-kernels"
+  },
+  {
+   "platform": "intel",
+   "source": "oneDNN Layer Normalization primitive with RMSNorm mode (dnnl_rms_norm flag)",
+   "notes": "oneDNN's layer-normalization primitive gained an RMSNorm mode (skip re-centering, use RMS statistics) optimized for Intel CPU and Xe GPUs; supports int8 quantized output + zero-points; fp32 accumulation. This is the Intel vendor reference for both CPU and GPU.",
+   "url": "https://uxlfoundation.github.io/oneDNN/dev_guide_layer_normalization.html"
+  },
+  {
+   "platform": "intel",
+   "source": "Intel XeTLA / oneDNN-graph fused RMSNorm (Xe HPG/HPC)",
+   "notes": "XeTLA provides tile-based GPU primitives (subgroup/SLM reductions, fp32 accumulate) used to build fused RMSNorm on Intel Arc/Data-Center GPU Max; exposed through oneDNN graph fusions.",
+   "url": "https://www.intel.com/content/www/us/en/developer/articles/release-notes/oneapi-deep-neural-network-library-release-notes.html"
+  },
+  {
+   "platform": "cpu",
+   "source": "PyTorch Inductor (torch.compile) + oneDNN/Eigen CPU",
+   "notes": "torch.compile lowers RMSNorm to a single fused CPU loop (vectorized, fp32 accumulate); oneDNN provides the optimized CPU RMSNorm primitive; eager CPU path composes aten mul/mean/rsqrt. vLLM ships csrc/cpu/layernorm.cpp for x86 inference.",
+   "url": "https://docs.vllm.ai/en/latest/design/fusions/"
+  }
+ ],
+ "perf_baselines": [
+  {
+   "hardware": "A100-SXM4-40GB",
+   "metric": "GB/s + % peak + speedup-vs-PyTorch",
+   "value": "RMSNorm: 1365 GB/s = 88% of 1555 GB/s peak; 8.1x faster than PyTorch eager (0.04 ms vs 0.30 ms). PyTorch baseline only ~168 GB/s = 11% peak. Shape: hidden=4096, seq=2048, fp16.",
+   "source": "Subhadip Mitra 'From 11% to 88% Peak Bandwidth' + bassrehab/triton-kernels roofline (https://subhadipmitra.com/blog/2025/triton-kernels-llm-inference/)"
+  },
+  {
+   "hardware": "A100-SXM4-40GB",
+   "metric": "GB/s + % peak (RMSNorm+residual fused)",
+   "value": "Fused RMSNorm+residual: 1285 GB/s = 83% peak; 6.0x vs PyTorch (0.05 ms vs 0.32 ms). fp16, hidden=4096, seq=2048.",
+   "source": "bassrehab/triton-kernels (https://github.com/bassrehab/triton-kernels)"
+  },
+  {
+   "hardware": "A100-80GB",
+   "metric": "speedup + memory reduction (per-op)",
+   "value": "Liger-Kernel RMSNorm: ~7x faster and ~3x lower peak memory than HF eager at hidden=16384; benchmark grid hidden\u2208{4096,8192,12288,16384}, seq\u2208{4096,8192,12288,16384}, bf16, batch=4, median of 10 runs.",
+   "source": "Liger Kernel paper arXiv:2410.10989v2 (https://arxiv.org/html/2410.10989v2)"
+  },
+  {
+   "hardware": "A100 (Triton tutorial GPU)",
+   "metric": "GB/s (LayerNorm fwd+bwd; RMSNorm comparable)",
+   "value": "~962 GB/s Triton vs ~587 GB/s PyTorch at N=15360, M=4096, fp16 (combined fwd+bwd). Forward-only RMSNorm reaches near the ~1.3-1.4 TB/s class on A100.",
+   "source": "Triton 05-layer-norm tutorial (https://triton-lang.org/main/getting-started/tutorials/05-layer-norm.html)"
+  },
+  {
+   "hardware": "AMD MI355X (CDNA4, gfx950)",
+   "metric": "GB/s + % peak + speedup",
+   "value": "RMSNorm Triton: 3554 GB/s = ~44% of 8 TB/s peak; avg 1.71x, best 2.44x vs PyTorch; best shape [4,4096,3072], bf16.",
+   "source": "HuggingFace rocm-kernels skill (https://mcpservers.org/agent-skills/huggingface/rocm-kernels)"
+  },
+  {
+   "hardware": "AMD Radeon AI PRO R9700 (RDNA4, gfx1201)",
+   "metric": "GB/s + % peak + speedup",
+   "value": "RMSNorm Triton: 483 GB/s = ~79% of ~608 GB/s peak; avg 2.90x, best 3.97x vs PyTorch (higher gains because RDNA4 PyTorch backend immature); best shape [1,8192,2048], bf16.",
+   "source": "HuggingFace rocm-kernels skill (https://mcpservers.org/agent-skills/huggingface/rocm-kernels)"
+  },
+  {
+   "hardware": "H100-SXM (HBM3, 3350-3400 GB/s peak)",
+   "metric": "GB/s (extrapolated machine-balance)",
+   "value": "No isolated public RMSNorm GB/s number found, but a well-tuned fused RMSNorm is bandwidth-bound and reaches the same ~85-90% of peak as on A100 \u2192 ~2.9-3.0 TB/s achievable. H100 has 1.64x the bandwidth of A100 (3350 vs 2039 GB/s HBM).",
+   "source": "H100/A100 bandwidth spec (https://www.spheron.network/blog/nvidia-a100-vs-h100/) + A100 88%-peak result above"
+  },
+  {
+   "hardware": "NVIDIA GB10 (DGX Spark, sm_121, 48 SM)",
+   "metric": "GB/s + % peak (best estimate)",
+   "value": "~205-235 GB/s achievable for a well-tuned fused RMSNorm = ~75-86% of the 273 GB/s LPDDR5X peak (LPDDR5X sustains a lower fraction of peak than HBM, and 24MB L2 lets the weight vector stay resident). Latency for [2048,4096] bf16 \u2248 2*2048*4096*2 B / 220e9 \u2248 152 us.",
+   "source": "GB10 spec 273 GB/s/48 SM (https://blog.kubesimplify.com/day-3-the-dgx-spark-unpacked-gb10-unified-memory-sm-121-and-the-one-reason-this-hardware-exists) + A100 88%-peak analogy"
+  }
+ ],
+ "correctness": {
+  "dtype_tolerances": "Practice across vLLM/FlashInfer/HF cross-checks: fp16 atol=rtol=1e-2; bf16 atol=rtol=1e-2 (vLLM benchmark_rmsnorm calculate_diff uses torch.allclose(atol=1e-2, rtol=1e-2) on bf16). KernelBud local harness (bench.py) is looser for bf16: fp16 atol=rtol=1e-2; bf16 atol=1e-1, rtol=5e-2 \u2014 this is what generated kernels are graded against. fp32 reference comparisons use atol=rtol\u22481e-5..1e-6. Tolerances must be this loose because the cast-order ambiguity (cast-then-weight vs weight-then-cast) alone produces bf16 max-abs differences ~0.03 (vLLM v0.20.0 regression, TE issue #1132).",
+  "numerical_stability": "MANDATORY: accumulate the sum of squares (and compute mean, +eps, rsqrt, and the divide) in fp32 even when input/output are fp16/bf16. All canonical kernels do this: Triton loads row .to(tl.float32); vLLM does float x=static_cast<float>(val); variance+=x*x then rsqrtf; HF/LLaMA do hidden_states.to(torch.float32). Use rsqrt/rsqrtf (one op, avoids an explicit divide). eps goes INSIDE the sqrt added to the mean-square. No online/streaming algorithm is needed (single non-subtracting reduction, unlike softmax/LayerNorm which benefit from max-subtraction/Welford) \u2014 RMSNorm just needs fp32 accumulation. For very large N (sum of squares can overflow fp16's 65504 max), fp32 accumulation also prevents overflow; an extra-careful path scales x before squaring.",
+  "edge_cases": [
+   "fp16 sum-of-squares OVERFLOW: accumulating x^2 in fp16 overflows past 65504 for typical hidden sizes \u2014 this is THE classic RMSNorm pitfall; causes large perplexity degradation on LLaMA. Must accumulate in fp32.",
+   "WEIGHT-MULTIPLY CAST ORDER: y=(x*rsqrt).to(half)*w (HF/LLaMA) vs y=(x*rsqrt*w_fp32).to(half) (vLLM/TE/Apex) differ by ~0.03 abs in bf16; a generated kernel must match whichever oracle is used or tolerances must absorb it (bench.py uses input-dtype-only reference, so kernels doing fp32-internal actually beat the oracle's precision \u2014 fine within 1e-2/1e-1).",
+   "EPS INSIDE vs OUTSIDE sqrt: adding eps to RMS after the sqrt (instead of to mean-square before) is a real bug that silently passes loose tolerances at large N but fails for small N / small-magnitude rows.",
+   "NON-POWER-OF-2 N (e.g. 768, 1023, 4097 in the KernelBud edge_sizes): Triton needs BLOCK_SIZE=next_power_of_2(N) + mask=offs<N with other=0.0 on load (zeros don't affect the sum) AND on store; a kernel that assumes N is a multiple of the vector width (half2/float4) corrupts the tail \u2014 handle the remainder scalar loop (vLLM has a scalar_op fallback).",
+   "N LARGER THAN ONE BLOCK / >64KB-per-row: Triton single-pass requires N*elem_size<64KB (MAX_FUSED_SIZE=65536//elem_size); larger N needs a multi-pass / multi-block reduction. Exceeding shared-memory triggers Triton OutOfResources.",
+   "INT32 OFFSET OVERFLOW: for very large M*N, program_id*stride can exceed 2^31-1 (int32) \u2192 negative offset \u2192 illegal memory access; use int64 offsets for big tensors.",
+   "NEAR-ZERO / ALL-ZERO ROW: if a row is all zeros, mean-square=0 and RMS=sqrt(eps); output is 0 (well-defined) only because eps>0 \u2014 a kernel that omits eps divides by zero (NaN/Inf).",
+   "WEIGHT DTYPE MISMATCH: weight may be fp32 while activations are bf16 (HF default) \u2014 kernel must handle/cast weight; vLLM issue #42325 was a regression where the kernel ignored weight dtype and always used fp32.",
+   "GEMMA (1+weight): forgetting the unit offset for Gemma-family models gives a completely wrong result; LLaMA must NOT add it."
+  ]
+ },
+ "optimization_knobs": [
+  "Row-parallel layout: one program/CTA per row (token); each thread strides over the N (hidden) dimension. Standard across Triton, vLLM, cuDNN.",
+  "fp32 accumulation of sum-of-squares (correctness AND avoids fp16 overflow); rsqrt/rsqrtf for the inverse-RMS (one op).",
+  "Single-pass / fused: read x exactly once for the reduction and reuse from registers/L1 for the normalize+scale; fuse normalize+weight (and +residual add, +quantize) into one kernel to cut memory round-trips. Fusion is the single biggest lever (PyTorch eager 11% -> Triton 88% of peak on A100).",
+  "Vectorized memory access: half2/float4/vec_n_t (128-bit) loads & stores to saturate bandwidth; provide a scalar remainder path for non-multiple-of-vector-width tails. (vLLM templated VEC_SIZE; CUDA kernels use float4.)",
+  "BLOCK_SIZE = next_power_of_2(N) capped at MAX_FUSED_SIZE = 65536//elem_size (Triton); mask for the non-pow2 tail. num_warps = clamp(BLOCK_SIZE//256, 1, 8) (Triton tutorial heuristic). Autotune over BLOCK_SIZE/num_warps/num_stages.",
+  "Reduction strategy: warp-shuffle (__shfl_down_sync) intra-warp + shared-memory across warps, OR cub::BlockReduce<float,1024> (vLLM). Broadcast the final 1/rms via shared memory / a single shuffle.",
+  "Cache 1/rms per row for the backward pass (Liger) to avoid recomputing statistics; cache/keep the small weight vector resident in L2 (24MB on GB10 easily holds N<=4096 weight).",
+  "Occupancy: pick threads-per-block so N/threads is small (2-8 elements/thread) while keeping enough blocks to cover all SMs; on a 48-SM GB10 ensure M >> 48 rows for full occupancy (all benchmark shapes have M>=1024).",
+  "NVIDIA-specific: tensor cores are IRRELEVANT (no matmul) \u2014 RMSNorm is a bandwidth/reduction op; use async cp.async (Hopper/Blackwell) only to overlap the row load with reduction; cuDNN SM100 fuses RMSNorm+Hadamard+amax. Use rsqrtf intrinsic.",
+  "AMD-specific (CDNA/RDNA): retune BLOCK_SIZE/num_warps/waves-per-SIMD via ROCm Triton or hand-tune CK layernorm2d tiles; use 128-bit global loads; LDS for cross-wave reduction. RDNA4 leaves the most headroom over PyTorch.",
+  "Intel-specific: oneDNN RMSNorm primitive or XeTLA tiles \u2014 subgroup reductions + SLM, fp32 accumulate; pick subgroup size 16/32 for Xe.",
+  "CPU-specific: torch.compile/Inductor or oneDNN \u2014 vectorize (AVX-512/AMX-bf16) the N loop, fp32 accumulate, parallelize over rows (M) with OpenMP; keep weight in cache."
+ ],
+ "canonical_shapes": [
+  "KernelBud harness (bench.py rmsnorm): small {M:1024,N:768}, medium {M:4096,N:1024}, large {M:4096,N:4096}, llama {M:2048,N:4096}; edge {M:1023,N:768}, {M:4097,N:1024}; dtypes fp16+bf16",
+  "vLLM benchmark_rmsnorm: bf16, hidden=head_num*128 with head_num in {32,48} (=> hidden 4096, 6144), batch in {1,4,16,64}, seq in {64,128,256,512,1024}, with and without residual",
+  "Liger-Kernel paper: hidden in {4096,8192,12288,16384}, seq in {4096,8192,12288,16384}, batch 4, bf16",
+  "Triton 05-layer-norm tutorial: M=4096 rows, N swept 1024..15360+ (e.g. up to 8192/15360), fp16",
+  "LLM hidden-dim canon: 4096 (Llama-7B/8B), 5120 (13B), 6144, 8192 (70B), 12288, 16384; seq/token counts 2048-8192; weight vector length = hidden",
+  "Stress/edge: non-power-of-2 hidden (768, 1023, 1537, 3072), and N>64KB/elem to force multi-pass"
+ ],
+ "gb10_target": "Best estimate: a well-tuned fused RMSNorm on the NVIDIA GB10 (48 SM, sm_121 Blackwell, 273 GB/s LPDDR5X unified memory, 24MB L2) should reach roughly 205-235 GB/s of effective traffic, i.e. ~75-86% of the 273 GB/s theoretical peak. Reasoning: (1) RMSNorm is purely memory-bandwidth-bound \u2014 arithmetic intensity \u2248 3 flop/byte vs GB10's ~125 TFLOPS fp16 / 273 GB/s \u2248 458 flop/byte machine balance \u2014 so the ~125 TFLOPS tensor figure is irrelevant; only GB/s matters and tensor cores are unused. (2) The minimal traffic is 2*M*N*elem_size (read x + write y; the N-element weight is tiny and stays resident in the 24MB L2), so a perfect kernel is bounded by peak bandwidth. (3) On A100 (HBM2e) a good fused Triton RMSNorm hits 88% of peak; LPDDR5X sustains a somewhat lower fraction of its theoretical peak than HBM (more bank-conflict / refresh sensitivity, lower channel count), so derate to ~75-86%. (4) Concretely, for the 'llama' shape [M=2048, N=4096] bf16, bytes = 2*2048*4096*2 = 33.6 MB, so at ~220 GB/s the kernel takes ~152 us; the 'large' [4096,4096] bf16 = 67 MB \u2192 ~305 us. Achieving the top of the range requires: one CTA per row, fp32 accumulation, 128-bit (vec) loads/stores, BLOCK_SIZE=next_pow2(N) with masked tail, num_warps tuned (4-8 for N=4096), and ensuring M >= a few hundred so all 48 SMs are saturated (all canonical shapes satisfy this). Falling to ~150-180 GB/s would indicate scalar/un-vectorized loads, non-pow2 mishandling, or insufficient occupancy. NOTE GB10's unified-memory model: avoid any host/device staging \u2014 operate in place on the unified buffer to not pay extra LPDDR traffic.",
+ "sources": [
+  "https://docs.pytorch.org/docs/2.9/generated/torch.nn.RMSNorm.html",
+  "https://github.com/meta-llama/llama/blob/main/llama/model.py",
+  "https://github.com/huggingface/transformers/blob/main/src/transformers/models/llama/modeling_llama.py",
+  "https://triton-lang.org/main/getting-started/tutorials/05-layer-norm.html",
+  "https://arxiv.org/html/2410.10989v2",
+  "https://github.com/linkedin/Liger-Kernel",
+  "https://github.com/vllm-project/vllm/blob/main/csrc/libtorch_stable/layernorm_kernels.cu",
+  "https://docs.flashinfer.ai/api/norm.html",
+  "https://docs.flashinfer.ai/generated/flashinfer.norm.rmsnorm.html",
+  "https://docs.nvidia.com/deeplearning/cudnn/v1.9.0/operations/Normalizations.html",
+  "https://github.com/NVIDIA/TransformerEngine/issues/1132",
+  "https://github.com/NVIDIA/apex/issues/1652",
+  "https://github.com/pytorch/pytorch/issues/157345",
+  "https://mcpservers.org/agent-skills/huggingface/rocm-kernels",
+  "https://uxlfoundation.github.io/oneDNN/dev_guide_layer_normalization.html",
+  "https://www.intel.com/content/www/us/en/developer/articles/release-notes/oneapi-deep-neural-network-library-release-notes.html",
+  "https://subhadipmitra.com/blog/2025/triton-kernels-llm-inference/",
+  "https://github.com/bassrehab/triton-kernels",
+  "https://blog.kubesimplify.com/day-3-the-dgx-spark-unpacked-gb10-unified-memory-sm-121-and-the-one-reason-this-hardware-exists",
+  "https://www.spheron.network/blog/nvidia-a100-vs-h100/",
+  "https://github.com/bzhangGo/rmsnorm",
+  "https://docs.vllm.ai/en/latest/design/fusions/"
+ ]
+}

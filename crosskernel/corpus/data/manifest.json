@@ -1,0 +1,83 @@
+{
+ "conflicts": [
+  "GB10 PEAK-TFLOPS denominator: corpus/crosskernel/targets.py state GB10 dense fp16/bf16 = 125 TFLOPS, fp32 = 31, bandwidth = 273 GB/s. But the BINDING harness bench.py has NO GB10 entry in _KNOWN_GPUS, so detect_gpu() falls into the clock-heuristic branch and (per the real run.log) reports peak_tflops_fp16=59.4, peak_tflops_fp32=29.7, peak_bandwidth_gb_s=500.0 (the clamped floor, not 273). CONSEQUENCE: bench.py's pct_peak_compute is taken against 59.4 TFLOPS, so the matmul baseline shows 104.8% (xlarge) and 148.5% (llm_mlp) 'of peak' -- physically impossible, an artifact of the ~2x-too-low denominator. Any 'pct_peak' from the harness on GB10 must be RE-NORMALIZED to 125 TFLOPS (fp16/bf16) / 31 (fp32) / 273 GB/s before comparison to the corpus targets. crosskernel/targets.py:179 explicitly warns 'NOT in AutoKernel's _KNOWN_GPUS -> roofline would mis-fall-back to clock heuristic.'",
+  "GB10 fp16 dense peak is itself UNMEASURED: the 125 TFLOPS figure is DERIVED (NVFP4-dense 500 TFLOPS / 4), not measured. Tom's Hardware measured 101 TFLOPS BF16 matmul (~81% of the 125 claim); published GB10 numbers are almost all NVFP4-sparse marketing (1 PFLOP) or FP32-CUDA-core (31 TFLOPS). The corpus's own gb10_target flags this and says the fp16/bf16 estimate must be validated by real measurement -- so the 125 number is a soft anchor, not ground truth.",
+  "GB10 bandwidth: spec 273 GB/s vs measured 200-213 GB/s (~73-78% of spec) across the corpus's own sources; AND the harness uses 500 GB/s. Three different numbers. Effective-BW scoring must use ~200-213 GB/s (measured achievable), NOT 273 (spec) and NOT 500 (harness fallback).",
+  "fp32 matmul tolerance is internally inconsistent vs reality: bench.py sets fp32 atol=rtol=1e-4, but the real GB10 run.log shows true-IEEE-fp32 matmul FAILS this at 'large' (max_abs 4.88e-4) and 'deep_k' (1.86e-3) purely from reduction-ORDER differences vs torch.matmul/cuBLAS -- no TF32 involved. So the corpus 'fp32 must avoid TF32' rule is necessary but NOT sufficient: even correct fp32 can exceed 1e-4 on large-K. results.tsv confirms this is 'near-zero allclose brittleness', a harness-tolerance artifact rather than a real kernel bug.",
+  "matmul TFLOPS-vs-cuBLAS framing: the corpus lists cuBLAS/CUTLASS as the 'performance oracle', but the harness NEVER calls cuBLAS directly -- it calls reference_fn = torch.matmul (which on CUDA dispatches to cuBLAS) and reports speedup_vs_pytorch. So 'X% of cuBLAS TFLOPS' and 'speedup_vs_pytorch' are the SAME axis on NVIDIA; treat them as one metric, not two independent ones.",
+  "A100 fp16 attention efficiency: FlashAttention-2 paper variously cited as ~230 TFLOPS = 73% of 312 peak AND ~225 TFLOPS = 72% MFU in the same corpus block -- minor (~1-2%) but the two figures are from different runs (kernel-only vs end-to-end). Use ~73% kernel / ~72% MFU, do not average.",
+  "H100 cuBLAS achievable fp16 quoted as both '~700-790 TFLOPS (70-80%)' (cuBLAS 12.0 blog) and per-size '102.6-721.6 TFLOPS' (openai/triton#2339) -- the low end of the sweep (102 TFLOPS) is small-shape, not a contradiction once shape is fixed, but the corpus presents them side by side without that caveat.",
+  "RMSNorm/reduce bf16 tolerance in bench.py is atol=1e-1, rtol=5e-2 -- far looser than the corpus's normalization guidance (bf16 ~2e-2). A generated rmsnorm/reduce kernel can pass the harness while being ~5x outside the corpus 'good' accuracy band; the harness is the binding gate, so flag that harness rmsnorm/reduce accuracy is intentionally loose."
+ ],
+ "gaps": [
+  "SIX of the harness's nine kernel types have NO researched corpus entry. The provided JSON deeply covers only matmul, softmax, layernorm. bench.py + reference.py + kernels/ define and gate FOUR more with full configs/baselines that the corpus omits: flash_attention (causal SDPA, fp16/bf16 only, atol 1e-2/2e-2, FA2/FA3 are the obvious external refs but no per-platform block exists), fused_mlp (SwiGLU down(silu(x@Wg^T)*(x@Wu^T))@Wd^T -- Liger SwiGLU is the ref, absent), cross_entropy (fused log-softmax+NLL, returns SCALAR mean -- Liger fused-linear-CE is the ref, absent), rotary_embedding (interleaved RoPE, absent). TWO more are harness-only with loose tol: rmsnorm (Llama RMSNorm, Liger/Apex ref) and reduce (row sum). Build corpus blocks for these 6 before they can be scored against anything but PyTorch.",
+  "No high-precision (fp64) reference anywhere. The corpus and harness both define 'correct' purely as allclose-vs-PyTorch-in-the-same-low-dtype. There is no fp64/CPU-fp64 golden to measure TRUE rel-error against; the harness even casts both sides to fp32 in _compare(). For a rigorous accuracy axis you must ADD an fp64 reference (run reference op in float64 on CPU, compare the kernel's upcast output) -- this is the single biggest methodology gap.",
+  "No CPU/AMD/Intel reference impls are exercised by the harness at all -- bench.py is CUDA-only (device='cuda' hardcoded in run_correctness/run_performance). The corpus's rocBLAS/CK/oneDNN/XeTLA/libxsmm references are informational for cross-platform ranking (crosskernel/targets.py) but cannot be run by the binding harness. Cross-platform comparison is static/ranked-only, never measured, except on the one local GB10 (+ Grace CPU via crosskernel).",
+  "GB10 fp16/bf16 dense tensor throughput has NO direct measurement in the corpus (125 is derived; 101 BF16 is a single third-party matmul point). Every GB10 compute target is an estimate -- the harness itself is the only way to get a real number, and its denominator is wrong (see conflicts). Need a one-time calibration run of cuBLAS large-square on the actual GB10 to fix the peak.",
+  "Softmax/layernorm GB10 effective-BW targets are extrapolated from data-center HBM GPUs (Triton tutorial on H100-class), NOT measured on LPDDR5X. LPDDR5X achievable efficiency (~73-78% of spec, measured 200-213 GB/s) is lower than HBM; the ~205-245 GB/s 'good kernel' band is a projection.",
+  "No coverage of the harness's actual primary-size choice quirk: run_performance always benchmarks the 'large' label as primary (matmul large = 2048^3, only 49.5-92.9% peak), NOT the compute-bound xlarge/llm_mlp where the kernel is strongest. A single-number 'throughput_tflops' from the harness under-represents peak-achievable; corpus targets are stated for 2048-4096 square but the harness headline is 2048 only.",
+  "edge/irregular-shape accuracy data is thin: run.log shows fp16 matmul edge_1023 and edge_1537 FAIL at max_abs 0.125 (the fp8-ish 0.125 quantum) -- but the corpus gives no expected error model for non-tile-multiple fp16 GEMM, so there's no reference to decide if 0.125 is a real masking bug or expected fp16-at-K=1023 noise. (It is almost certainly a tail-masking/accumulation bug given fp32-accum should keep K=1023 well under 1e-2.)"
+ ],
+ "coverage": [
+  {
+   "kernel_type": "matmul (dense GEMM C=A@B, 2-D)",
+   "platforms_covered": [
+    "nvidia",
+    "amd",
+    "intel",
+    "cpu",
+    "portable"
+   ],
+   "best_reference": "PRIMARY (binding, what bench.py runs): reference.matmul_ref = torch.matmul -> cuBLAS/cuBLASLt on CUDA. EXTERNAL perf oracle for the same axis: cuBLAS 12.x (de-facto), with CUTLASS 3.x/4.x Stream-K (example 74) as the open near-peak study ref and the Triton 03/09 tutorials as the portable baseline the autokernel kernels/matmul.py derives from.",
+   "comparison_metrics": [
+    "speedup_vs_pytorch (== speedup vs cuBLAS on NVIDIA; harness computes ref_ms/kernel_ms)",
+    "throughput_tflops = 2*M*N*K / kernel_s (harness flops_fn)",
+    "pct of TRUE peak: kernel_tflops / 125 (fp16/bf16) or /31 (fp32) on GB10 -- DO NOT use harness pct_peak_compute (59.4 denom)",
+    "max_abs_error & pct_within_tol vs torch.matmul at atol/rtol = fp16 1e-2 / bf16 2e-2 / fp32 1e-4",
+    "rel-error vs fp64 golden (must ADD; not in harness)",
+    "L2-swizzle / roofline: arithmetic_intensity vs ridge_point (compute-bound for n>=512)"
+   ],
+   "gb10_target": "fp16/bf16 large-square (2048-4096): 70-90 TFLOPS (stretch 95), i.e. 55-75% of 125 TFLOPS dense; a strong result is >=60% (~75 TFLOPS) and >=1.0x speedup_vs_pytorch. fp32: 20-26 TFLOPS (cap 31, no TF32 under 1e-4 tol). Tiny/tall/skinny/llm_qkv(K=512): bandwidth-bound, score vs ~200-213 GB/s effective, good=70-85%. EMPIRICAL (real run.log, autotune+swizzle kernel): 55-88 TFLOPS across sizes, 0.95-1.44x vs PyTorch, llm_mlp 88 TFLOPS @1.43x -- already in-band."
+  },
+  {
+   "kernel_type": "softmax (row-parallel, numerically-stable; memory-bound)",
+   "platforms_covered": [
+    "nvidia",
+    "amd",
+    "intel",
+    "cpu",
+    "portable"
+   ],
+   "best_reference": "PRIMARY (binding): reference.softmax_ref = F.softmax(x, dim=-1) -> ATen _softmax (cuDNN/eager). EXTERNAL: Triton 02-fused-softmax (autokernel kernels/softmax.py is a near-copy); Liger ops/softmax.py for the online >BLOCK_SIZE path; Milakov-Gimelshein (arXiv:1805.02867) as the online-normalizer algorithm ref; FlashAttention for the fused-online-softmax variant.",
+   "comparison_metrics": [
+    "bandwidth_gb_s = 2*rows*cols*bytes / kernel_s (harness bytes_fn = read+write)",
+    "pct of TRUE peak BW: bandwidth_gb_s / 273 (spec) AND / ~205 (measured achievable) -- NOT /500 harness fallback",
+    "speedup_vs_pytorch (H100 reference gap ~350->820 GB/s = 2.3x headroom)",
+    "row-sum == 1.0 check + max_abs_error vs F.softmax at atol/rtol fp32 1e-5 / fp16 1e-3 / bf16 2e-3 (TIGHT)",
+    "all -inf / overflow edge behavior must match PyTorch (NaN for fully-masked row)"
+   ],
+   "gb10_target": "Memory-bound (AI ~O(1) << ridge 458 FLOP/byte). Good kernel: 205-245 GB/s effective (75-90% of 273); realistic LPDDR5X-derated 190-220 GB/s. Bar: >=200 GB/s on mid-width (cols 1k-16k, many rows); ~220-240 'good', ~245 stretch. Very wide (cols 50257/32768) needs two-pass/online -> re-reads input, lower effective. Tiny (cols<=128, 'narrow') is launch-bound, well under peak. Beat naive PyTorch baseline (~100-170 GB/s) by 1.5-2x."
+  },
+  {
+   "kernel_type": "layernorm (row reduction + affine, biased var, eps inside sqrt; memory-bound)",
+   "platforms_covered": [
+    "nvidia",
+    "amd",
+    "intel",
+    "cpu",
+    "portable"
+   ],
+   "best_reference": "PRIMARY (binding): reference.layernorm_ref = F.layer_norm(x, x.shape[-1:], w, b, eps=1e-5) -> ATen native_layer_norm. EXTERNAL: Triton 05-layer-norm (autokernel kernels/layernorm.py derives from it; two-pass mean/var in fp32); NVIDIA Apex layer_norm_cuda (Welford single-pass, fp32 accum, warp-shuffle) for the streamed/large-N ref; Liger LayerNorm (caches rstd, ~30% faster).",
+   "comparison_metrics": [
+    "bandwidth_gb_s = (2*batch*dim + 2*dim)*bytes / kernel_s (harness bytes_fn)",
+    "pct of TRUE peak BW (/273 and /~205, not /500)",
+    "speedup_vs_pytorch (eager fused-vs-multi-kernel: 10-20% -> 80-88% of peak is the known win)",
+    "max_abs_error vs F.layer_norm at atol/rtol fp32 1e-5 / fp16 1e-3 / bf16 2e-3 (TIGHT)",
+    "rel-error vs fp64 golden (mean/var in fp32 mandatory; bf16 7-bit mantissa is the binding constraint)",
+    "occupancy: must parallelize WITHIN a row when batch < 48 SMs (the harness has no such shape, but KernelBench 16x4.19M does)"
+   ],
+   "gb10_target": "Memory-bound. Good kernel: 200-230 GB/s effective (73-84% of 273); compute (125 TFLOPS) never the limiter. fp16 -> ~50-58 GMelem/s; e.g. (8192,4096) fp16 ~0.6-0.7 ms. fp32 doubles bytes -> ~half element-rate. Bar: >=75% of 273 (~205 GB/s) AND all 48 SMs busy. Harness shapes (batch 32-8192, dim 128-8192) all have rows>=SMs so one-row-per-program is fine; few-rows-large-N (not in harness) would need split-N."
+  }
+ ],
+ "recommended_methodology": "CONCRETE 3-AXIS PROTOCOL for scoring a generated kernel against this corpus. Treat bench.py as the BINDING gate (never modify) but ADD the fp64 accuracy axis it lacks.\n\n=== AXIS 1: ACCURACY (rel-error vs HIGH-PRECISION reference) ===\nThe harness only does allclose vs the SAME-dtype PyTorch op (and casts both to fp32 in _compare), which conflates kernel error with reference rounding. STRENGTHEN it: (a) Generate inputs with the harness's exact generator + seed=42 per (size,dtype). (b) Compute a GOLDEN in float64 on CPU: ref64 = op(inputs.double()). (c) Run the kernel, upcast output to fp64, report rel_err = ||out.double()-ref64|| / ||ref64|| (L2) AND max elementwise |out-ref64|/(|ref64|+eps). (d) ALSO keep the binding harness check: torch.allclose vs the in-dtype PyTorch ref at the bench.py tolerances (matmul fp16 1e-2/bf16 2e-2/fp32 1e-4; softmax+layernorm fp32 1e-5/fp16 1e-3/bf16 2e-3; rmsnorm/reduce loose 1e-1/5e-2). A kernel PASSES accuracy only if it clears BOTH the harness allclose AND has rel-err <= ~sqrt(K)*eps_dtype for GEMM (so large-K/deep_k/llm_mlp are the binding cases) / <= ~1e-3 fp16, ~1e-2 bf16 for the normalization ops. CRITICAL RULE from real GB10 data: fp32 GEMM at large/deep_k legitimately exceeds the harness 1e-4 from reduction-ORDER alone -- so for fp32 GEMM, gate on rel-err-vs-fp64 (expect ~1e-6) and treat a harness 1e-4 allclose FAIL with rel-err<1e-5 as PASS-with-brittleness, exactly as results.tsv annotates. Mandatory invariants per op: matmul accumulator in fp32 (never down-cast between K-tiles, no silent TF32 for fp32 inputs); softmax row-sum==1 and subtract-max; layernorm/rmsnorm mean/var in fp32, eps inside sqrt, biased var.\n\n=== AXIS 2: STABILITY (adversarial inputs) ===\nReuse the harness Stage-3 adversarial battery EXACTLY (it is the binding definition): near_max (x*60000 fp16 / x*1e30 else), near_zero (x*1e-6), mixed_scale (random 1e3/1e-3), all_zeros, all_same(0.5) -- applied to the 'small' size, first dtype, with tolerances RELAXED 10x, and the rule 'kernel may have NaN/Inf ONLY where the PyTorch reference also does'. ADD targeted cases the corpus calls out but the harness misses: (a) GEMM non-tile-multiple K (1023,1537) to catch K-tail masking bugs -- run.log shows the baseline FAILS these at max_abs 0.125, a real masking/accumulation bug, NOT noise (fp32-accum should keep K=1023 << 1e-2). (b) softmax fully-masked / all -inf row -> must match PyTorch (NaN). (c) layernorm constant row (var->0) -> rstd=1/sqrt(eps), no NaN. (d) fp16 overflow: large-magnitude K=8192 GEMM must not spuriously inf if fp32-representable (tests reduced-precision-reduction is OFF). Determinism: harness Stage-4 requires 3 runs bitwise-identical (torch.equal) -- a Split-K/atomic kernel that is non-deterministic FAILS this even if accurate, so prefer deterministic reduction or fixed-order Split-K.\n\n=== AXIS 3: PERFORMANCE (vs best reference + roofline) ===\nPrimary metric = speedup_vs_pytorch from bench.py (on NVIDIA this IS speedup-vs-cuBLAS/cuDNN, since reference_fn dispatches there). Secondary = absolute throughput_tflops (compute-bound: matmul/fused_mlp) or bandwidth_gb_s (memory-bound: softmax/layernorm/rmsnorm/reduce/rotary/cross_entropy). CRITICAL GB10 CORRECTION: bench.py mis-detects GB10 (not in _KNOWN_GPUS) and uses peak_fp16=59.4 TFLOPS / peak_bw=500 GB/s, producing >100% 'pct_peak' artifacts. RE-NORMALIZE every harness pct against the TRUE GB10 peaks from crosskernel/targets.py: 125 TFLOPS fp16/bf16, 31 fp32, 273 GB/s spec / ~205 GB/s measured-achievable. Roofline: ridge = 125e12/273e9 = 458 FLOP/byte (~229 MACs/byte); classify compute- vs memory-bound by arithmetic_intensity (harness already computes flops/bytes), then score against the RIGHT ceiling -- % of 125 TFLOPS for compute-bound, % of ~205 GB/s for memory-bound. Targets to clear per kernel: matmul large-square 70-90 TFLOPS (>=60% = strong) and >=1.0x vs PyTorch; softmax >=200 GB/s; layernorm >=205 GB/s (>=75% of 273). Bench protocol = the harness's: triton.testing.do_bench(warmup=25, rep=100, median); per-size sweep across the harness test_sizes; headline on 'large' but ALSO report the compute-bound xlarge/llm_mlp where peak shows (baseline hit 88 TFLOPS/1.43x on llm_mlp vs only 55 on large). Cross-platform: only GB10 (+Grace CPU via crosskernel) is MEASURED; H100/A100/MI300X/PVC are static-ranked from targets.py peaks -- never claim a measured cross-platform number the harness didn't produce.\n\n=== COMBINED VERDICT ===\nA generated kernel is corpus-COMPETITIVE iff: (1) harness correctness=PASS OR PASS-with-documented-fp32-brittleness (rel-err-vs-fp64 < 1e-5 while only the 1e-4 allclose trips on large-K) ; (2) passes the extended adversarial+edge battery (esp. non-tile-multiple K masking) ; (3) deterministic ; (4) speedup_vs_pytorch >= 1.0x AND >= the per-kernel %-of-true-peak bar after re-normalizing the GB10 denominators. Record raw harness output PLUS the re-normalized pct_peak and the fp64 rel-err alongside it so the corpus targets (which are in true-peak units) are directly comparable."
+}

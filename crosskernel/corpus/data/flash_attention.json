@@ -1,0 +1,208 @@
+{
+ "kernel_type": "flash_attention",
+ "math": "Scaled dot-product attention (causal), matching PyTorch/ATen F.scaled_dot_product_attention semantics.\n\nINPUTS: Q in R[..., L, d], K,V in R[..., S, d] (this corpus/kernel: shape [Z=batch, H=heads, N=seq, d=head_dim], with M=L=N for self-attention). Optional sm_scale (default 1/sqrt(d)). Causal flag.\n\nDEFINITION (per (batch,head), L=query len, S=key len):\n  scale = 1/sqrt(d) if scale is None else scale\n  S_raw = (Q @ K^T) * scale                      # [L, S]   logits\n  if causal: S_raw[i,j] = -inf for j > i         # strictly-upper-triangular masked (diagonal kept)\n  P = softmax(S_raw, dim=-1)                      # row softmax over key axis\n  O = P @ V                                       # [L, d]\n\nCANONICAL PyTorch \"equivalent implementation\" (docs.pytorch.org, verbatim):\n  L,S = query.size(-2), key.size(-2)\n  scale_factor = 1/math.sqrt(query.size(-1)) if scale is None else scale\n  attn_bias = torch.zeros(L,S, dtype=query.dtype, device=query.device)\n  if is_causal:\n      temp_mask = torch.ones(L,S, dtype=torch.bool).tril(diagonal=0)\n      attn_bias.masked_fill_(temp_mask.logical_not(), float('-inf'))\n  attn_weight = query @ key.transpose(-2,-1) * scale_factor\n  attn_weight += attn_bias\n  attn_weight = torch.softmax(attn_weight, dim=-1)\n  attn_weight = torch.dropout(attn_weight, dropout_p, train=True)   # default dropout_p=0.0\n  return attn_weight @ value\n\nREPO REFERENCE (kernels/flash_attention.py + reference.py flash_attention_ref): builds mask = torch.triu(ones(Lq,Sk), diagonal=1) -> masked_fill(-inf); softmax(dim=-1); matmul(P,V). Equivalent to causal SDPA. Default sm_scale = d**-0.5.\n\nCAUSAL CONVENTION: tril(diagonal=0) kept / triu(diagonal=1) masked. Equivalently keep j<=i (when L==S, query i attends to keys 0..i). For L!=S, PyTorch aligns the bottom-right of the LxS mask (query token i attends keys 0..(i + S - L)).\n\nFLOP COUNT (the standard literature count, used to convert ms->TFLOPS):\n  non-causal: 4 * B * H * N^2 * d   (2 matmuls QK^T and PV, each 2*N^2*d).\n  causal: half of that, ~2 * B * H * N^2 * d (FA papers report dividing by 2 for causal).\nSoftmax/exp FLOPs are not counted in the matmul-FLOP convention.\n\nGQA/MQA variant: K,V have fewer heads; repeat_interleave K,V by (Hq/Hkv) (enable_gqa=True). Not used by the repo kernel (Hq==Hkv).",
+ "reference_impls": [
+  {
+   "platform": "nvidia",
+   "source": "FlashAttention (Dao-AILab/flash-attention) \u2014 FA2 (sm80+) and FA3 (sm90/Hopper)",
+   "notes": "Exact tiled attention with online softmax; fp32 accumulation. FA2 kernels for Ampere/Ada/Hopper; FA3 adds warp-specialization, WGMMA, TMA, ping-pong + intra-warpgroup GEMM-softmax pipelining, FP8 (e4m3) block-quantization + incoherent (Hadamard) processing. API: flash_attn_func(q,k,v,dropout_p=0.0,softmax_scale=None,causal=False,window_size=(-1,-1),...). Head dims up to 256 (>192 bwd needs A100/H100). fp16/bf16; FP8 fwd on Hopper.",
+   "url": "https://github.com/Dao-AILab/flash-attention"
+  },
+  {
+   "platform": "nvidia",
+   "source": "cuDNN 9 fused flash attention (SDPA)",
+   "notes": "Closed-source vendor FMHA; up to 2x faster than PyTorch eager BF16, up to 3x in FP8; up to ~1.2 PFLOPS FP8 on H100/H200. Used as the SOTA baseline FA3 compares against (FA3 up to 2.0x faster than cuDNN for fp16 large-seq). Available via cudnn-frontend graph API and torch SDPA cuDNN backend.",
+   "url": "https://developer.nvidia.com/blog/accelerating-transformers-with-nvidia-cudnn-9/"
+  },
+  {
+   "platform": "nvidia",
+   "source": "CUTLASS / CuTe FMHA \u2014 examples/77_blackwell_fmha (SM100 Blackwell), Hopper FMHA (SM90)",
+   "notes": "Collective-builder fused MHA fprop; head dims 32/64/128; fp16/bf16/fp8. Blackwell FMHA up to ~1.2 PFLOPS fp16, ~1.7 PFLOPS fp8. Reference for CuTe/TMA/WGMMA (Hopper) and tcgen05/tensor-memory (Blackwell) building blocks.",
+   "url": "https://github.com/NVIDIA/cutlass/blob/main/examples/77_blackwell_fmha/77_blackwell_fmha.cu"
+  },
+  {
+   "platform": "portable",
+   "source": "Triton tutorial 06-fused-attention (FlashAttention-2)",
+   "notes": "Canonical portable FA2: online softmax, autotuned BLOCK_M in {64,128}, BLOCK_N in {32,64,128}, num_warps {4,8}, num_stages 2-4 (CUDA) / 1 (HIP). Supports causal, fp16, fp8 (e5m2). HEAD_DIM 16/32/64/128/256. This is the structural template the repo kernel follows.",
+   "url": "https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html"
+  },
+  {
+   "platform": "nvidia",
+   "source": "Liger-Kernel (linkedin/Liger-Kernel) FlashAttention-2 Triton",
+   "notes": "Triton FA2 with HF SDPA monkey-patch; supports fp16/bf16, attention mask, attention bias, GQA, causal, and differing Q vs KV seqlen. Torch+Triton only deps. Good cross-vendor (also targets AMD).",
+   "url": "https://github.com/linkedin/Liger-Kernel"
+  },
+  {
+   "platform": "amd",
+   "source": "ROCm/flash-attention \u2014 Composable Kernel (CK) backend + Triton backend; AOTriton",
+   "notes": "CK is default backend for MI200/MI250/MI300X (gfx90a/gfx942); Triton backend also available (fp16/bf16/fp32, CDNA). AOTriton is the ahead-of-time-compiled Triton attention used by PyTorch SDPA on ROCm. Natively in F.scaled_dot_product_attention since PyTorch 2.3 ROCm. head dims to 256.",
+   "url": "https://rocm.blogs.amd.com/artificial-intelligence/flash-attention/README.html"
+  },
+  {
+   "platform": "amd",
+   "source": "AMD Composable Kernel (ROCm/composable_kernel) device_grouped/batched FMHA",
+   "notes": "Hand-tuned CK fmha templates (gfx942) used for MLPerf MI300X prefill attention; FP8 decode paged attention. Backs the CK path of ROCm flash-attention.",
+   "url": "https://github.com/ROCm/composable_kernel"
+  },
+  {
+   "platform": "intel",
+   "source": "oneDNN Graph SDPA (Intel XMX GPUs) + XeTLA",
+   "notes": "oneDNN provides fused SDPA pattern (Graph API) for f16/bf16 with f32 intermediate, head dim d<=512, on Intel Xe GPUs with XMX; also CPU runtime. XeTLA is Intel's low-level template lib used as the SOTA target for Triton-XPU FA (Triton FA reaching 80-90% of XeTLA).",
+   "url": "https://uxlfoundation.github.io/oneDNN/dev_guide_graph_sdpa.html"
+  },
+  {
+   "platform": "cpu",
+   "source": "PyTorch SDPA math/flash CPU backend + torch.compile Inductor; oneDNN",
+   "notes": "CPU path: flash-attention CPU kernel in ATen (fused, fp32/bf16) and Inductor-generated fused attention; oneDNN SDPA graph for x86. Reference math fallback = the canonical pseudocode above. Eigen/libxsmm provide the underlying GEMM microkernels.",
+   "url": "https://docs.pytorch.org/tutorials/intermediate/scaled_dot_product_attention_tutorial.html"
+  },
+  {
+   "platform": "portable",
+   "source": "Repo reference: kernels/flash_attention.py (Triton FA2) + reference.py::flash_attention_ref (ATen ground truth)",
+   "notes": "Ground-truth in this corpus. Triton kernel: BLOCK_M=BLOCK_N=64, one program per (batch,head,query-block), online softmax, fp32 accumulate, causal skip of upper KV blocks, head_dim constexpr in {16,32,64,128,256}. Reference uses triu(diag=1) mask + F.softmax.",
+   "url": "file:///home/bud/ditto/KernelBud/autokernel/kernels/flash_attention.py"
+  }
+ ],
+ "perf_baselines": [
+  {
+   "hardware": "H100 SXM5",
+   "metric": "TFLOPS fp16 fwd (% of 989 peak)",
+   "value": "FlashAttention-3 up to 740 TFLOPS = 75% of peak; 1.5-2.0x faster than FA2 fwd, 1.5-1.75x bwd",
+   "source": "FlashAttention-3 paper (tridao.me/blog/2024/flash3, arXiv:2407.08608)"
+  },
+  {
+   "hardware": "H100 SXM5",
+   "metric": "TFLOPS fp8 fwd",
+   "value": "FA3 FP8 close to 1.2 PFLOPS/s; cuDNN 9 FP8 SDPA also ~1.2 PFLOPS (H200)",
+   "source": "FA3 paper; NVIDIA cuDNN 9 blog"
+  },
+  {
+   "hardware": "H100 SXM5",
+   "metric": "TFLOPS fp16 (cuDNN baseline)",
+   "value": "cuDNN ~565-574 TFLOPS in FA3 comparison figs; FA3 up to 2.0x faster than cuDNN at large seq",
+   "source": "FA3 paper Fig.5/6 (extracted: 'cuDNN 574 565')"
+  },
+  {
+   "hardware": "H100",
+   "metric": "FA2 baseline on Hopper",
+   "value": "FA2 only ~35% utilization on H100 (motivates FA3); GEMM gets 80-90%",
+   "source": "FlashAttention-3 paper abstract"
+  },
+  {
+   "hardware": "A100 (40/80GB)",
+   "metric": "TFLOPS fp16/bf16 fwd (% of 312 peak)",
+   "value": "FA2 up to 230 TFLOPS = ~73% of peak fwd; bwd up to 63% peak; ~2x faster than FA1; ~2x faster than Triton/xformers; up to 9x vs vanilla PyTorch",
+   "source": "FlashAttention-2 blog (HazyResearch) / arXiv:2307.08691"
+  },
+  {
+   "hardware": "A100",
+   "metric": "end-to-end GPT training",
+   "value": "up to 225 TFLOPS/A100 = 72% model-FLOP-utilization; 1.3x end-to-end vs FA1",
+   "source": "FlashAttention-2 blog (HazyResearch)"
+  },
+  {
+   "hardware": "MI300X",
+   "metric": "TFLOPS bf16 (% of 1307 peak)",
+   "value": "Realized bf16 GEMM ~620 TFLOPS (~47% of 1307 marketed peak); attention well below peak; H100/H200 >2.5x MI300X TFLOPS in some attention scenarios; specialized kernels up to 1.51x over FA2 on MI300",
+   "source": "SemiAnalysis MI300X vs H100 benchmark; AttentionEngine arXiv:2502.15349"
+  },
+  {
+   "hardware": "RTX 5090 (Blackwell consumer sm_120)",
+   "metric": "TFLOPS bf16 (% of 209.5 peak)",
+   "value": "Hand-written FA fwd 197.7 TFLOPS = 94.4% of 209.5 peak; PyTorch FA 186.7 (89.1%); cuDNN 203.6 (97.2%). Shape B1 H8 Lq4096 Lkv8192 d128",
+   "source": "gau-nernst 'Speed-of-Light FA for 5090' (gau-nernst.github.io/fa-5090)"
+  },
+  {
+   "hardware": "H100 (Triton FA2 tutorial)",
+   "metric": "TFLOPS fp16",
+   "value": "~143-166 TFLOPS fwd non-causal, ~113-165 TFLOPS causal (B4 H32 d64, seq 1k-16k)",
+   "source": "Triton tutorial 06-fused-attention; tritonbench"
+  },
+  {
+   "hardware": "B200 (Blackwell datacenter)",
+   "metric": "TFLOPS fused attention",
+   "value": "CuTile/CUTLASS FMHA up to ~1007 TFLOPS (2.5x FA2); CUTLASS Blackwell FMHA up to 1.2 PFLOPS fp16 / 1.7 PFLOPS fp8",
+   "source": "CUTLASS examples/77_blackwell_fmha; CuTile eval"
+  },
+  {
+   "hardware": "Intel Xe GPU (XeTLA)",
+   "metric": "TFLOPS fp16",
+   "value": "XeTLA FA fwd median ~110 TFLOPS causal-true, ~65 TFLOPS non-causal (B4 H48 seq1024 d64); Triton-XPU targets 80-90% of XeTLA",
+   "source": "intel/intel-xpu-backend-for-triton issue #773"
+  },
+  {
+   "hardware": "GB10 (Grace-Blackwell sm_121, DGX Spark)",
+   "metric": "peak tensor TFLOPS (measured mma)",
+   "value": "BF16 212.9, FP16 213.0, FP8 213.7, TF32 53.3 TFLOPS; NVFP4 ~427-504 dense / ~973-1007 (2:4 sparse) TFLOPS; mem BW 273 GB/s theoretical, ~200-213 measured",
+   "source": "NVIDIA Dev Forums 'Detailed Compute Performance Metrics for DGX Spark' #351993; nvfp4bench thread #373618"
+  },
+  {
+   "hardware": "GB10 (DGX Spark)",
+   "metric": "LLM prefill (attention-heavy)",
+   "value": "Llama3.1-8B ~7,991 tokens/s prefill (batch1); bandwidth-bound for dense decode (~273 GB/s wall)",
+   "source": "LMSYS DGX Spark in-depth review (lmsys.org/blog/2025-10-13)"
+  }
+ ],
+ "correctness": {
+  "dtype_tolerances": "Practice (FlashAttention test suite, tests/test_flash_attn.py): RELATIVE tolerance vs an fp32-upcast reference \u2014 assert (out-out_ref).abs().max() <= 2 * (out_pt-out_ref).abs().max() for forward, and <= 3x for backward grads (dq,dk,dv), plus small additive slack (+1e-5 typical, +2e-4 for split-kv, +1e-3 for some grads). i.e. the fused kernel must be within 2x the error of naive fp16/bf16 PyTorch, both measured against fp32. Absolute-tolerance practice for autokernel-style harnesses: fp32 atol=rtol=1e-3 (or 1e-2 for accumulation-heavy); fp16 atol~=1e-2..2e-2, rtol~=1e-2..1e-3; bf16 atol~=2e-2..3e-2, rtol~=1.6e-2 (bf16 has 8 mantissa bits => ~1e-2 relative floor). RMSE anchors from FA3 paper Table 3: fp16 baseline vs FA2/FA3 both ~1.7x lower RMSE than naive (softmax kept in fp32); FP8 FA3 RMSE 9.1e-3 vs standard FP8 2.4e-2 (=2.6x better); ablations 'no block quant' 9.3e-3, 'no incoherent' 2.4e-2.",
+  "numerical_stability": "Online (streaming) softmax with running row-max m_i and running denominator l_i; rescale accumulator by alpha=exp(m_old-m_new) per KV block (log-sum-exp / safe-softmax trick) so exp() never overflows. ALWAYS subtract running max before exp. fp32 accumulation for QK^T scores, the exp/probabilities, the l_i sum, and the P@V accumulator even when I/O is fp16/bf16 (this is why FA is ~1.7x more accurate than naive fp16 attention). Final divide by l_i once at the end. For FP8: per-block (block-wise) quantization scales + incoherent processing (multiply Q,K by random orthogonal/Hadamard matrix, O(d log d)) to tame outliers. NOTE ('Is Flash Attention Stable?', arXiv:2405.02803): the rescaling factors make FA show ~1 order of magnitude (~10x) MORE numeric deviation from an fp64 reference than baseline attention does at BF16 \u2014 so deviation is bounded but real; bound model-weight impact via Wasserstein distance. Welford is NOT used for attention (that's for mean/variance norms); the attention analog is the m_i/l_i online-softmax recurrence.",
+  "edge_cases": [
+   "Fully-masked row: in causal attention the FIRST query token attends to exactly 1 key; but if a row has ZERO valid keys (e.g. all-masked custom mask, or padding-only KV block), naive softmax over all -inf gives 0/0 = NaN. The repo reference.py does NOT guard this (-inf row -> softmax NaN); flash kernels with online softmax produce 0/0 (l_i=0) -> NaN or garbage. Harness must use shapes where every query has >=1 key (pure causal self-attn with L==S is safe: diagonal kept).",
+   "Non-power-of-2 sizes: seq_len not a multiple of BLOCK_M/BLOCK_N needs boundary masking (offs<N) with other=0 on loads and -inf fill on logits for OOB keys; head_dim not in {16,32,64,128,256} breaks the repo kernel (D must be constexpr power-of-2 for tl.trans / tensor-core tiling). Odd head_dim (e.g. 80, 96, 192) needs padding to next supported size.",
+   "Causal masking off-by-one: must keep the diagonal (j<=i, tril diagonal=0 / triu mask diagonal=1). Masking the diagonal too gives a fully-masked first row -> NaN. For L!=S, alignment is bottom-right (query i sees keys 0..i+S-L).",
+   "Overflow/underflow: without max-subtraction, exp(QK^T*scale) overflows fp16 (>65504) for large logits; large head_dim or unnormalized Q/K inflate scores. Underflow: exp(very-negative) flushes to 0, fine, but if ALL probs underflow l_i->0 you divide by ~0.",
+   "Near-zero cancellation: l_i (sum of exp) accumulated in fp16 loses precision; must accumulate in fp32. catastrophic cancellation in alpha rescale if m jumps a lot \u2014 fp32 m_i/l_i required.",
+   "-inf * 0 = NaN: applying causal mask via multiply (qk * mask) instead of tl.where/masked_fill introduces NaN when score is -inf; use where/select, and ensure exp(-inf)=0 not NaN.",
+   "bf16 mantissa floor: bf16 (7-8 mantissa bits) cannot meet fp16/fp32 tolerances; needs relaxed rtol~1.6e-2. fp8 needs block-quant or fails RMSE by ~2.6x.",
+   "GQA/MQA head broadcast: if Hq!=Hkv must repeat_interleave K,V; getting the head-group mapping wrong silently corrupts output."
+  ]
+ },
+ "numerical_stability": "Online safe-softmax: running max m_i + running sum l_i, accumulator rescaled by exp(m_old - m_new) each KV tile; fp32 accumulation for scores/exp/sum/PV even with fp16/bf16 I/O (gives ~1.7x lower RMSE than naive fp16 per FA3 Table 3). Single final divide by l_i. FP8: block-wise quant scales + incoherent (Hadamard) processing for outliers (2.6x lower RMSE). Caveat: rescaling adds ~10x more deviation vs fp64 than baseline at bf16 (arXiv:2405.02803), still bounded.",
+ "canonical_shapes": [
+  "FlashAttention canonical sweep: head_dim in {64,128} (also 256), hidden=2048 (=> 32 heads@64 or 16 heads@128), seq_len in {512,1k,2k,4k,8k,16k}, batch = 16384/seqlen (constant ~16k total tokens), causal and non-causal.",
+  "FlashAttention-3 paper bench: hidden=2048, head_dim in {64,128,256}, seq 512..16k, batch s.t. total tokens=16k, H100 80GB SXM5, fp16 and fp8.",
+  "Triton tutorial 06-fused-attention: Z=4 (batch), H=32 heads, HEAD_DIM=64 (and 128), N_CTX in {1024,2048,4096,8192,16384}, causal=True/False, fp16/fp8.",
+  "RTX 5090 speed-of-light FA: batch=1, heads=8, Q_len=4096, KV_len=8192, head_dim=128, bf16 (non-square / cross-attention shape).",
+  "Intel XeTLA/Triton-XPU: 4x48x1024x64 (batch4, heads48, seq1024, d64), causal true and false.",
+  "LLM-realistic (Llama/GPT): GPT-2 d_head=64 H=12; Llama-7B d_head=128 H=32; BERT-base d_head=64 H=12; typical seq 512-4096. (repo models/: gpt2, llama_7b, bert_base.)",
+  "Repo/KernelBench-style default for this kernel: [batch=Z, heads=H, seq=N, head_dim=D] with D in {16,32,64,128,256}, BLOCK_M=BLOCK_N=64, causal=True, sm_scale=1/sqrt(D); test e.g. Z=4,H=32,N in {1024,2048,4096},D=64/128."
+ ],
+ "optimization_knobs": [
+  "Tiling/block sizes: BLOCK_M (query tile) 64 or 128, BLOCK_N (KV tile) 32/64/128; head_dim kept whole in registers (constexpr). Repo uses 64x64; H100 FA2/Triton prefers 128x64 or 128x128 at d=64/128. Pick BLOCK so SMEM (Q+K+V tiles) and registers fit; smaller BLOCK_N improves occupancy at small head_dim.",
+  "Tensor/matrix cores: NVIDIA \u2014 mma.m16n8k16 (Ampere/Ada/sm_120 consumer Blackwell incl. RTX 5090), WGMMA warpgroup async (Hopper sm_90), tcgen05/tensor-memory (Blackwell datacenter sm_100); AMD \u2014 MFMA (CDNA, gfx942); Intel \u2014 XMX/DPAS. Use fp16/bf16 inputs with fp32 accumulate.",
+  "Async copy / memory pipelining: cp.async (Ampere/Ada/sm_120), TMA + cp.async.bulk (Hopper/Blackwell) to overlap K/V tile loads with compute; num_stages=2-4 (CUDA) software-pipelines the KV loop. GB10/sm_121 supports cp.async.bulk(TMA) though simple kernels can stay on Ampere-style cp.async.",
+  "Warp specialization & ping-pong (Hopper FA3): split producer (TMA loads) vs consumer (WGMMA) warps; inter-warpgroup ping-pong scheduling overlaps softmax(exp) of one warpgroup with GEMM of another (570->620 TFLOPS); intra-warpgroup 2-stage GEMM-softmax pipeline (620->640-661 TFLOPS). num_warps {4,8}.",
+  "Fusion: fuse QK^T, scale, mask, online-softmax, PV into one kernel (no HBM round-trip of the L\u00d7S score matrix \u2014 the core FA win, O(N) memory not O(N^2)); fuse scale into QK; optionally fuse RoPE/bias/dropout. Causal: skip KV blocks entirely above the diagonal (kv_end = (pid_m+1)*BLOCK_M) ~ halves work.",
+  "Vectorization & layout: 128-bit vectorized loads (float4/half8); ensure Q/K/V contiguous in head_dim for coalesced loads; transpose K to put seq in SMEM contiguous (FA3 uses a transpose kernel / LDSM). Pad head_dim to {64,128} for tensor-core friendliness.",
+  "Occupancy & registers: balance BLOCK size vs registers (Hopper RMEM 256 regs/thread, 256KiB SMEM/SM; GB10 24MB L2, sm_121); too-large tiles spill. Tune num_warps/num_stages via autotune (Triton configs sweep BM{64,128}xBN{32,64,128}x warps{4,8}x stages{1..4}).",
+  "Low precision: FP8 (e4m3 fwd) with per-block quant scales + incoherent (Hadamard) processing; on GB10 also NVFP4 microscaling (1 PFLOP sparse) \u2014 but attention accuracy needs block quant. FP8 gives ~2x TFLOPS on Hopper; on GB10 FP8 mma is 1:1 with FP16 (~213 TFLOPS), so FP8 helps bandwidth not compute there.",
+  "GB10/AMD/Intel portability: prefer the Triton FA2 kernel (portable) tuned with backend-specific num_stages (1 for HIP, 2-4 CUDA) and BLOCK sizes; on GB10 compile for sm_121 (not sm_100/sm_120 \u2014 code paths differ)."
+ ],
+ "gb10_target": "GB10 (Grace-Blackwell, sm_121, 48 SM @ up to 2.42 GHz, 24 MB L2, 128 GB LPDDR5x @ 273 GB/s theoretical / ~200-213 measured). MEASURED tensor-core peaks (NVIDIA Dev Forums #351993, mma microbench): BF16 212.9, FP16 213.0, FP8 213.7, TF32 53.3 TFLOPS \u2014 NOTE this is ~1.7x higher than the ~125 TFLOPS fp16 figure in the task brief, which likely refers to a clock/SKU-derated or non-mma estimate; I anchor on the measured ~213 TFLOPS but flag the discrepancy. FP8 is 1:1 with FP16 (no doubling) on GB10, so low precision helps only bandwidth.\n\nROOFLINE: causal FA arithmetic intensity ~ d/2 to d FLOP/byte of Q/K/V traffic; at head_dim 128 and seq>=2k the kernel is COMPUTE-bound (not the 273 GB/s wall). The 273 GB/s wall dominates only decode/short-seq or tiny head_dim. So a well-written FA fwd should track the tensor-core peak, not bandwidth.\n\nESTIMATE (fp16/bf16, causal, head_dim 128, seq>=4k, B*H large enough to fill 48 SMs): The closest real anchor is the RTX 5090 (also Blackwell, sm_120, Ampere-style mma) where hand-written FA hits 94% and cuDNN 97% of BF16 peak. GB10 shares the mma path but has far fewer SMs (48 vs 170), lower clock, and only 273 GB/s feeding them, so occupancy/launch and tile-load latency eat more of the peak. Realistic well-optimized Triton/CUDA FA2 on GB10: ~60-75% of 213 TFLOPS = ~130-160 TFLOPS fp16/bf16 for long causal seq; a naive/first-cut Triton kernel (like the repo 64x64 kernel) more like ~35-50% = ~75-105 TFLOPS. cuDNN/CUTLASS-Blackwell-class kernels could approach ~80-90% = ~170-190 TFLOPS. If one instead uses the conservative 125-TFLOPS brief figure as peak, scale all of the above by 125/213 (~0.59): well-tuned ~75-95 TFLOPS, naive ~45-65 TFLOPS.\n\nSHORT-SEQ / DECODE / small head_dim: bandwidth-bound at 273 GB/s (measured ~200-213) \u2014 expect attention to deliver only a fraction of compute peak; optimize for bytes (FP8/NVFP4 KV, fused, paged) rather than FLOPS there.\n\nRECOMMENDED HARNESS TARGET for autokernel on GB10: treat ~150 TFLOPS fp16/bf16 (\u224870% of measured 213 peak) as the \"good\" bar for causal head_dim-128 seq>=4k, ~190 TFLOPS as \"excellent\" (vendor-class), and flag <90 TFLOPS as under-optimized. Always validate correctness against reference.flash_attention_ref at fp32 (rtol 1e-3) and fp16/bf16 within 2x naive-fp16 error.",
+ "sources": [
+  "https://tridao.me/blog/2024/flash3/ (FlashAttention-3 blog: 740 TFLOPS fp16=75% H100 peak, 1.2 PFLOPS fp8, 1.5-2.0x vs FA2)",
+  "https://arxiv.org/pdf/2407.08608 / https://tridao.me/publications/flash3/flash3.pdf (FA3 paper: RMSE table fp8 9.1e-3 vs 2.4e-2=2.6x, cuDNN ~565-574 TFLOPS, FA2 35% H100, exp 3.9 TFLOPS special-func, bench shapes)",
+  "https://hazyresearch.stanford.edu/blog/2023-07-17-flash2 (FA2: 230 TFLOPS A100=73% peak, bwd 63%, 2x vs FA1, 225 TFLOPS e2e=72% MFU, head dim up to 256)",
+  "https://arxiv.org/pdf/2307.08691 (FlashAttention-2 paper)",
+  "https://docs.pytorch.org/docs/2.12/generated/torch.nn.functional.scaled_dot_product_attention.html (verbatim SDPA equivalent impl: scale=1/sqrt(d), tril(diag=0) causal, softmax dim=-1, dropout_p=0.0, enable_gqa repeat_interleave)",
+  "https://github.com/Dao-AILab/flash-attention (head dims<=256, Ampere/Ada/Hopper, fp16/bf16/fp8, flash_attn_func signature, bench shapes: d64/128 hidden2048 seq512-16k batch=16k/seq, accuracy <=2x baseline error)",
+  "tests/test_flash_attn.py via raw.githubusercontent (tolerance: out within 2x out_pt error vs fp32 ref; grads 3x; +1e-5/+2e-4/+1e-3 slack; fp32 upcast ref)",
+  "https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html (FA2 tutorial: BLOCK_M{64,128} BLOCK_N{32,64,128} warps{4,8} stages 2-4/1-HIP, causal, fp16/fp8, 143-166 TFLOPS)",
+  "https://developer.nvidia.com/blog/accelerating-transformers-with-nvidia-cudnn-9/ (cuDNN9 SDPA 2x BF16/3x FP8 vs eager, 1.2 PFLOPS fp8 H200)",
+  "https://github.com/NVIDIA/cutlass/blob/main/examples/77_blackwell_fmha/77_blackwell_fmha.cu (Blackwell FMHA, head dims 32/64/128, fp16/bf16/fp8, ~1.2 PFLOPS fp16 / 1.7 PFLOPS fp8)",
+  "https://rocm.blogs.amd.com/artificial-intelligence/flash-attention/README.html (ROCm FA: CK default + Triton backends, PyTorch 2.3 SDPA, 2-8x vs naive)",
+  "https://newsletter.semianalysis.com/p/mi300x-vs-h100-vs-h200-benchmark-part-1-training (MI300X bf16 ~620/1307 TFLOPS realized; H100>2.5x in attention)",
+  "https://arxiv.org/pdf/2502.15349 (AttentionEngine: 1.51x over FA2 on MI300; 0.92x H100 throughput ratio at 16k)",
+  "https://gau-nernst.github.io/fa-5090/ (RTX 5090 sm_120 FA: 197.7/209.5 TFLOPS=94.4% bf16, cuDNN 97.2%; B1 H8 Lq4096 Lkv8192 d128; mma.m16n8k16, Ampere-style)",
+  "https://blog.kubesimplify.com/day-3-the-dgx-spark-unpacked-gb10-unified-memory-sm-121-and-the-one-reason-this-hardware-exists (GB10: sm_121, 48 SM, 6144 cores, 2.42GHz, 273 GB/s, 24MB L2, sm_121!=sm_120/sm_100)",
+  "https://forums.developer.nvidia.com/t/detailed-compute-performance-metrics-for-dgx-spark/351993 (GB10 measured mma: BF16 212.9, FP16 213.0, FP8 213.7, TF32 53.3 TFLOPS, 48 SM)",
+  "https://forums.developer.nvidia.com/t/gb10-really-does-hit-1-pflop-nvfp4-2-4-sparse-measured-with-an-open-source-tool-to-reproduce-it/373618 (GB10 NVFP4 486-504 dense / 973-1007 sparse TFLOPS; mem BW measured 200-213 GB/s of 273)",
+  "https://www.lmsys.org/blog/2025-10-13-nvidia-dgx-spark/ (GB10 Llama3.1-8B 7991 tps prefill; 273 GB/s bottleneck)",
+  "https://arxiv.org/pdf/2405.02803 (Is Flash Attention Stable?: FA ~1 order of magnitude / 2-5x more numeric deviation than baseline at BF16, Wasserstein bound, rescaling-factor cause)",
+  "https://uxlfoundation.github.io/oneDNN/dev_guide_graph_sdpa.html (oneDNN SDPA: f16/bf16, f32 intermediate, d<=512, Intel XMX + CPU)",
+  "https://github.com/intel/intel-xpu-backend-for-triton/issues/773 (XeTLA FA 110/65 TFLOPS causal/non-causal 4x48x1024x64; Triton 80-90% of XeTLA)",
+  "https://github.com/linkedin/Liger-Kernel (Liger FA2 Triton: fp16/bf16, mask, bias, GQA, causal, diff Q/KV len)",
+  "https://arxiv.org/abs/2603.08721 KernelCraft (agentic kernel-gen on emerging HW; FlashAttention task 17, SDPA task 16; platform-specific tolerances)",
+  "file:///home/bud/ditto/KernelBud/autokernel/kernels/flash_attention.py and reference.py (repo ground-truth kernel + ATen reference, BLOCK_M=BLOCK_N=64, D constexpr {16,32,64,128,256}, causal triu(diag=1))"
+ ]
+}

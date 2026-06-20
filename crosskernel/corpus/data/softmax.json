@@ -1,0 +1,179 @@
+{
+ "kernel_type": "softmax",
+ "math": "Definition (matches PyTorch torch.softmax / ATen aten::_softmax and oneDNN). For input x over a reduction axis of length N (softmax along the last dim in this harness; reference is F.softmax(x, dim=-1)), per independent row:\n\n  y_i = exp(x_i) / sum_{j=1..N} exp(x_j)\n\nNumerically-stable form actually computed (subtract per-row max nu = max_j x_j; softmax is shift-invariant so output is identical mathematically):\n\n  nu   = max_j x_j\n  y_i  = exp(x_i - nu) / sum_{j=1..N} exp(x_j - nu)\n\noneDNN states it exactly: dst(ou,c,in) = exp(src(ou,c,in) - nu(ou,in)) / SUM_ic exp(src(ou,ic,in) - nu(ou,in)), with nu(ou,in) = max_ic src(ou,ic,in) \"used to produce numerically stable results.\"\n\nlog_softmax variant (more stable, used inside cross-entropy): y_i = (x_i - nu) - log(sum_j exp(x_j - nu)) = x_i - nu - logsumexp.\n\nReference semantics a correct kernel must equal: output is the row-wise normalized probability distribution (each row sums to 1, all entries in (0,1)); invariant to adding a constant to a row; for fp16/bf16 inputs PyTorch upcasts the reduction/exp/sum to fp32 internally then casts the result back (intermediate accumulation in fp32). Properties to preserve: sum over reduction axis == 1.0 (to tolerance), monotonic, shift-invariant. Gradient (for completeness): dL/dx_i = y_i * (g_i - sum_j y_j g_j) where g = dL/dy.",
+ "reference_impls": [
+  {
+   "platform": "portable",
+   "source": "Triton tutorial 02-fused-softmax (triton-lang)",
+   "notes": "Canonical row-parallel fused softmax: one program per row; BLOCK_SIZE = next_power_of_2(n_cols); load full row to SRAM with mask (col<n_cols, other=-inf); subtract row max; tl.exp; tl.sum; divide; single write. num_warps=8, num_stages=4 (2 for small SRAM). The harness's own kernels/softmax.py is a near-exact copy of this.",
+   "url": "https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html"
+  },
+  {
+   "platform": "portable",
+   "source": "KernelBench level1/23_Softmax.py (Scaling Intelligence, Stanford)",
+   "notes": "Reference Model: forward returns torch.softmax(x, dim=1); get_inputs() -> tensor of shape (batch_size=4096, dim=393216). This is the canonical autograder reference op the autokernel system is graded against.",
+   "url": "https://github.com/ScalingIntelligence/KernelBench"
+  },
+  {
+   "platform": "nvidia",
+   "source": "Liger-Kernel ops/softmax.py (LinkedIn)",
+   "notes": "Production Triton softmax. Single-block path when n_cols<=BLOCK_SIZE: max -> exp(x-m) -> /sum. Multi-block path when n_cols>BLOCK_SIZE: ONLINE softmax recurrence d = d*exp(m_old - m_new) + sum(exp(xblk - m_new)) over blocks, then second pass exp(x-m)/d. BLOCK_SIZE/num_warps from calculate_settings (Unsloth heuristic): num_warps=4 default; >=2048->8, >=8192->16, >=32768->32. Mask other=-inf (fwd), 0.0 (bwd).",
+   "url": "https://github.com/linkedin/Liger-Kernel/blob/main/src/liger_kernel/ops/softmax.py"
+  },
+  {
+   "platform": "nvidia",
+   "source": "FlashAttention (Dao-AILab) \u2014 online softmax inside attention",
+   "notes": "For attention, softmax is fused into the QK^T->P->PV pipeline using the online-softmax recurrence (running max m_i, running sum l_i, rescale prior output by exp(m_old-m_new)); never materializes the NxN probability matrix. Softmax statistics always accumulated in fp32 even for fp16/bf16/fp8 inputs. FA2 parallelizes over seq-len and reduces non-matmul FLOPs; FA3 (Hopper) interleaves WGMMA matmul with softmax and uses TMA/warp-specialization.",
+   "url": "https://github.com/Dao-AILab/flash-attention"
+  },
+  {
+   "platform": "nvidia",
+   "source": "CUTLASS / CuTe (NVIDIA)",
+   "notes": "GEMM+Softmax fusion where the row reduction is fused into the preceding GEMM epilogue (Epilogue Visitor Trees, Hopper warp-specialized); fused multihead-attention examples (incl. Blackwell SM100 attention, CUTLASS example 77) implement online softmax with TMA async copy + WGMMA/UMMA. Used as the building block for cuDNN fused attention.",
+   "url": "https://github.com/NVIDIA/cutlass"
+  },
+  {
+   "platform": "nvidia",
+   "source": "NVIDIA reference algorithm \u2014 Milakov & Gimelshein 'Online normalizer calculation for softmax' (arXiv:1805.02867)",
+   "notes": "The foundational single-pass (online) softmax: fuse the max-finding and denominator accumulation into one pass over data using running (max, normalizer) state, halving memory traffic vs the classic 3-pass (max; exp+sum; divide). Basis for all flash-style kernels.",
+   "url": "https://arxiv.org/abs/1805.02867"
+  },
+  {
+   "platform": "amd",
+   "source": "AMD Composable Kernel (CK) + AOTriton / MIOpen (ROCm)",
+   "notes": "CK provides device softmax and the CK-based fused flash-attention (online softmax) used as the CDNA3/MI300 SDPA backend in vLLM and Transformer Engine. AOTriton ships ahead-of-time-compiled Triton attention (online softmax) selected by SDPA on ROCm (AOTriton 0.11b in recent ROCm). MIOpen provides softmax for DL ops. hipBLASLt/CK cover the GEMM portion.",
+   "url": "https://github.com/ROCm/composable_kernel"
+  },
+  {
+   "platform": "intel",
+   "source": "oneDNN softmax primitive (UXL Foundation; CPU + Intel GPU)",
+   "notes": "Cross-platform softmax/logsoftmax along an arbitrary axis. Exact stable formula with nu=max. dtypes f32,f64,bf16,f16,s8,u8 (fwd). 'accumulation_mode' knob: strict (extra fp32 accumulator) vs relaxed/any (accumulate in dst precision, faster, a few ulps less accurate). v3.7 improved fp16/bf16 softmax via relaxed accumulation. CPU path uses AVX-512/AMX vectorized expf.",
+   "url": "https://uxlfoundation.github.io/oneDNN/dev_guide_softmax.html"
+  },
+  {
+   "platform": "intel",
+   "source": "Intel XeTLA (Xe Templates for Linear Algebra) / oneMKL",
+   "notes": "XeTLA provides fused flash-attention with online softmax for Xe GPUs (Data Center GPU Max 'Ponte Vecchio', Arc); gated behind USE_XETLA in IPEX. Targets Xe-core with 16 vector + 16 matrix (XMX) engines.",
+   "url": "https://github.com/intel/xetla"
+  },
+  {
+   "platform": "cpu",
+   "source": "oneDNN / Eigen / PyTorch ATen vectorized softmax (CPU)",
+   "notes": "ATen CPU softmax: parallel-for over rows, vectorized max, vectorized exp (Sleef/AVX-512), vectorized sum, divide; fp32 accumulation. oneDNN provides the optimized JIT CPU kernels (AVX-512 processes 16 fp32 lanes; AMX path >5x AVX-512 baseline in oneDNN 3.0). Intel's 'Softmax Optimizations for Xeon' whitepaper documents the tiling/vectorization. torch.compile/Inductor lowers softmax to a fused Triton (GPU) or C++/OpenMP (CPU) reduction kernel.",
+   "url": "https://www.intel.com/content/dam/www/public/us/en/ai/documents/SoftmaxOptimizationsIntelXeonCPUs.pdf"
+  }
+ ],
+ "perf_baselines": [
+  {
+   "hardware": "H100 SXM5",
+   "metric": "GB/s (HBM throughput, standalone row softmax)",
+   "value": "Triton fused ~820 GB/s vs PyTorch F.softmax ~350 GB/s (2.3x)",
+   "source": "PyTorch/Triton softmax benchmarking writeups (kapilsharma.dev / community H100 SXM5 runs)"
+  },
+  {
+   "hardware": "NVIDIA data-center GPU (Triton tutorial bench, M=4096 rows)",
+   "metric": "GB/s vs column count N",
+   "value": "Triton: N=256 ->514, N=1024 ->1030, N=4096 ->1371, N=12288 ->1428 GB/s; PyTorch native: 694/1078/1314/1424; naive torch.jit: 206/355/339/376. Triton ~4x faster than Torch JIT, on par with native at large N.",
+   "source": "Triton docs, 02-fused-softmax tutorial benchmark table"
+  },
+  {
+   "hardware": "A100 80GB SXM",
+   "metric": "attention TFLOPS / % of fp16 tensor peak (softmax fused in FlashAttention-2)",
+   "value": "FA2 up to ~230 TFLOPS = ~73% of A100 fp16 peak (312 TFLOPS); ~225 TFLOPS (72% MFU) end-to-end",
+   "source": "FlashAttention-2 paper (arXiv:2307.08691) / Hazy Research blog"
+  },
+  {
+   "hardware": "H100 SXM5",
+   "metric": "attention TFLOPS / % peak (softmax fused, FA2 vs FA3)",
+   "value": "FA2 ~35% of H100 peak; FA3 up to 740 TFLOPS fp16 = ~75% of H100 peak (1.5-2.0x over FA2); fp8 ~1.2 PFLOPS",
+   "source": "FlashAttention-3 paper (arXiv:2407.08608), Tri Dao / Together AI / PyTorch blogs"
+  },
+  {
+   "hardware": "MI300X (CDNA3)",
+   "metric": "fp16 efficiency / bandwidth utilization",
+   "value": "fp16 attention/GEMM kernels: bandwidth util 78-88%, compute efficiency 65-72% on favorable shapes; system-level attention often ~45-50% of theoretical peak due to ROCm/compiler maturity. Peak HW: 1307 TFLOPS fp16, 5.3 TB/s HBM3, 192 GB.",
+   "source": "AMD MI300X performance analysis (arXiv:2510.27583); SemiAnalysis MI300X vs H100 benchmark"
+  },
+  {
+   "hardware": "NVIDIA GPUs (algorithmic, Milakov & Gimelshein)",
+   "metric": "speedup of online vs classic 3-pass softmax",
+   "value": "up to 1.3x standalone softmax; up to 5x for fused Softmax+TopK (from halving memory traffic)",
+   "source": "arXiv:1805.02867 'Online normalizer calculation for softmax'"
+  },
+  {
+   "hardware": "FlashAttention-2 (general, vs unfused PyTorch attention)",
+   "metric": "end-to-end speedup",
+   "value": "3-10x faster than standard (non-fused) attention; ~2x over FA1",
+   "source": "FlashAttention-2 paper / Dao-AILab README"
+  },
+  {
+   "hardware": "RTX 4090 (Ada, consumer)",
+   "metric": "peak HBM/GDDR6X bandwidth (memory-bound ceiling for softmax)",
+   "value": "~1008 GB/s sustained GDDR6X (384-bit); softmax is BW-bound so a good kernel approaches this minus overhead",
+   "source": "RTX 4090 spec breakdowns (gigagpu / runpod)"
+  },
+  {
+   "hardware": "Intel Xeon (Sapphire Rapids, AMX)",
+   "metric": "CPU softmax/op speedup AMX vs AVX-512",
+   "value": "oneDNN 3.0 AMX path >5x faster than AVX-512 baseline on relevant ops; AVX-512 processes 16 fp32 lanes/instruction",
+   "source": "oneDNN v3.x release notes / Phoronix Intel AMX review / Intel Softmax-on-Xeon whitepaper"
+  }
+ ],
+ "correctness": {
+  "dtype_tolerances": "This harness (bench.py 'softmax' entry) uses torch.allclose: fp32 atol=rtol=1e-5; fp16 atol=rtol=1e-3; bf16 atol=rtol=2e-3 (tighter than the harness's generic default of fp16 1e-2 / bf16 2e-2 / fp32 1e-4). Literature norms: KernelBench uses atol=rtol=1e-2 (loose, allows fp16/bf16 paths); FlashAttention-style checks commonly bf16/fp16 atol~2e-2. fp8 needs even looser. Rationale: softmax is well-conditioned (output in (0,1), row-sum=1) so fp32 can hold ~1e-5; fp16 mantissa ~1e-3; bf16 (8-bit mantissa) ~2e-3 to 2e-2.",
+  "numerical_stability": "REQUIRED: subtract per-row max before exp (shift-invariance) \u2014 without it, exp overflows to +inf for x>~88 in fp32 / x>~11 in fp16, giving inf/NaN. Accumulate max, exp, and sum in FP32 even when I/O is fp16/bf16 (PyTorch/ATen upcasts internally; FlashAttention keeps softmax stats in fp32 for all precisions). Online/single-pass softmax (Milakov-Gimelshein): maintain running (m, d) with rescale d = d*exp(m_old-m_new)+sum(exp(x-m_new)) to fuse max+sum into one pass and halve memory traffic; this is the Welford-analog used by flash attention. For log-softmax use logsumexp = m + log(sum(exp(x-m))). Use 1/sum reciprocal-multiply (e.g. __fdividef) instead of per-element divide. Fast intrinsic __expf trades a few ULP for speed but stays within fp16/bf16 tol.",
+  "edge_cases": [
+   "Non-power-of-2 N: Triton pads BLOCK_SIZE=next_pow2(N) and masks tail with other=-inf so padding doesn't corrupt the max (must use -inf, not 0); naive CUDA must guard col<N in every loop.",
+   "Fully-masked / all -inf row (causal or padding mask): max=-inf, exp(-inf-(-inf))=exp(NaN)=NaN, sum=0, 0/0 -> NaN. PyTorch softmax itself returns NaN for an all -inf row; FlashAttention guards this (treats empty row, outputs 0). A correct kernel must MATCH the chosen reference's behavior here.",
+   "Overflow: large positive logits without max-subtraction -> exp=+inf -> inf/inf=NaN. The max-subtract fix is mandatory.",
+   "Underflow / near-zero cancellation: after subtracting max, the max element's exp=1 dominates; tiny entries exp(x-max)~0 underflow harmlessly, but in bf16 the denominator can lose the small contributions (relaxed accumulation costs a few ulps).",
+   "Very large N (e.g. KernelBench's 393216 cols, or vocab 128k-256k): row doesn't fit in registers/SRAM -> must use multi-block/online recurrence or two-pass (Liger's >BLOCK_SIZE path); single-tile persistent kernels (Inductor uses persistent reduction only when R<~1024) become infeasible due to register pressure.",
+   "Single-element row (N=1): output must be exactly 1.0.",
+   "Identical/constant rows: all outputs = 1/N; tests the divide path.",
+   "Negative-zero / -inf in input (pre-masked attention scores) must propagate correctly through the masked load."
+  ]
+ },
+ "optimization_knobs": [
+  "NVIDIA (Triton): BLOCK_SIZE=next_pow2(n_cols) so one tile = one row in SRAM; num_warps 4/8/16/32 scaled by BLOCK_SIZE (Liger/Unsloth: >=2048->8, >=8192->16, >=32768->32); num_stages (software pipelining) 2-4 by SRAM; mask tail with other=-inf; persistent reduction (single global read+write) when row fits, else looped/online recurrence; vectorized loads (float4/half2).",
+  "NVIDIA (CUDA C++): one warp per row + __shfl_xor_sync tree reduction for max & sum (the harness's cuda/softmax.py); grid-stride over rows; half2 vectorized loads for fp16; __expf/__fdividef fast intrinsics; fp32 accumulators; __launch_bounds__ to tune occupancy (harness uses 8 warps/block=256 threads). For very wide rows: one CTA/row with block-level reduction in shared memory, or split-row + online merge.",
+  "NVIDIA (CUTLASS/CuTe, fused attention): online softmax fused into GEMM epilogue (Epilogue Visitor Trees on Hopper); TMA async copy + cp.async to overlap load with compute; WGMMA (Hopper) / UMMA (Blackwell SM100) tensor-core matmul interleaved with softmax (FA3 warp-specialization, producer/consumer warpgroups); never materialize NxN probs.",
+  "AMD (CK/AOTriton): wavefront=64 reductions (vs 32) -> tune lane count; LDS (shared mem) tiling; CK pipeline stages; Swizzled head-first MHA layout (~50% throughput gain, 80-97% L2 hit); matrix cores (MFMA) for the attention GEMMs; AOTriton AOT-compiled configs per shape.",
+  "Intel (oneDNN/XeTLA): accumulation_mode strict vs relaxed/any (fp32 accumulator vs dst-precision, perf vs ulp); XMX matrix engines + Xe-core SIMD for fused attention; SLM tiling; sub-group (SIMD16/32) reductions.",
+  "CPU (oneDNN/ATen/Eigen): parallel-for over rows (OpenMP); AVX-512 (16 fp32 lanes) / AMX vectorized expf (Sleef); blocking for L1/L2; fp32 accumulation; avoid recompute by storing exp results; cache-friendly row-contiguous layout.",
+  "Universal: fuse the 3 passes (max/exp+sum/divide) -> ideally 1 read + 1 write of the data (online softmax); reciprocal-multiply instead of divide; keep intermediates in registers/SRAM; vectorize global loads/stores to hit peak BW; choose persistent (in-tile) vs streaming based on row width."
+ ],
+ "canonical_shapes": [
+  "KernelBench level1/23: (4096, 393216) \u2014 torch.softmax(x, dim=1), the official autograder shape (very wide row, forces multi-block/streaming)",
+  "Triton tutorial benchmark: M=4096 rows x N in {256, 512, ..., 12288} columns (N=128*i, i=2..100) \u2014 the canonical GB/s-vs-N sweep",
+  "Attention-score softmax (in flash attention): (batch, heads, seq_q, seq_k), e.g. seq=512/1024/2048/4096/8192 with head_dim 64/128; the NxN row length = seq_k",
+  "LLM cross-entropy / vocab softmax: (batch*seqlen, vocab) with vocab in {32000, 50257, 128256, 163840, 256000} \u2014 wide-row, the Liger online-softmax regime",
+  "Classic classifier softmax: (batch, num_classes) with num_classes 1000 (ImageNet) / 1024",
+  "Transformer hidden-dim row softmax: rows = tokens (e.g. 8192-65536), cols = 768/1024/2048/4096/8192 \u2014 typical narrow-to-medium rows that fit a single tile",
+  "This harness's gen_softmax_inputs: 2D torch.randn(rows, cols), softmax over dim=-1 (last/cols)"
+ ],
+ "gb10_target": "GB10 is bandwidth-bound for softmax: 273 GB/s LPDDR5X (256-bit), 48 Blackwell SMs (sm_121, 6144 CUDA cores), ~1 PFLOP sparse / ~125 TFLOPS fp16 dense tensor. Softmax does essentially 1 read + 1 write of the tensor (online/fused) = 2*N*sizeof(dtype) bytes/row with arithmetic intensity ~O(1) FLOP/byte (a few exp + reductions), far below GB10's compute/BW ridge point (~125e12/273e9 ~ 458 FLOP/byte), so it is firmly memory-bound \u2014 the ~125 TFLOPS tensor figure is irrelevant; the 273 GB/s ceiling governs.\n\nBest-estimate achievable throughput: a well-tuned fused/online softmax should reach ~75-90% of 273 GB/s = ~205-245 GB/s effective on large, tile-fitting rows (e.g. cols 1k-16k, many rows for full occupancy). Reasoning: the Triton tutorial on data-center HBM GPUs hits ~85-95% of peak BW at large N (1428 GB/s on a card whose peak is ~1.5-2 TB/s, i.e. high-70s-to-90s %); the same kernel is BW-bound and should scale to GB10's lower-but-real 273 GB/s ceiling. In dtype terms ~205-245 GB/s ~ 100-120 G fp16-elements/s of softmax I/O.\n\nPractical caveats that pull the number down: (1) LPDDR5X has lower achievable-vs-spec efficiency than HBM, so realistic sustained may be closer to 70-80% -> ~190-220 GB/s. (2) Very wide rows (e.g. KernelBench 393216 cols) require multi-block/two-pass which re-reads input, roughly doubling traffic and lowering effective throughput. (3) Tiny rows (cols < ~256) are launch/occupancy-bound, not BW-bound, and will sit well under peak. (4) bf16/fp16 with fp32 accumulation is fine (compute headroom is large). Net target for the harness: aim for >=200 GB/s on canonical mid-width shapes (treat ~220-240 GB/s, ~80-88% of 273, as the 'good kernel' bar; ~245 GB/s as a stretch ceiling). Use PyTorch F.softmax on the GB10 as the live baseline to beat (expect the naive/native baseline to land roughly 100-170 GB/s, leaving 1.5-2x headroom for a fused kernel, mirroring the H100 350->820 GB/s gap).",
+ "sources": [
+  "https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html",
+  "https://github.com/ScalingIntelligence/KernelBench (level1/23_Softmax.py: torch.softmax(x, dim=1), shape (4096, 393216))",
+  "https://github.com/linkedin/Liger-Kernel/blob/main/src/liger_kernel/ops/softmax.py",
+  "https://arxiv.org/abs/1805.02867 (Milakov & Gimelshein, Online normalizer calculation for softmax; up to 1.3x softmax, 5x Softmax+TopK)",
+  "https://arxiv.org/pdf/2307.08691 (FlashAttention-2: A100 ~230 TFLOPS = 73% peak; 3-10x vs standard attention)",
+  "https://arxiv.org/pdf/2407.08608 (FlashAttention-3: H100 740 TFLOPS fp16 = 75% peak, 1.5-2x over FA2, fp8 ~1.2 PFLOPS; FA2 ~35% on H100)",
+  "https://hazyresearch.stanford.edu/blog/2023-07-17-flash2",
+  "https://tridao.me/blog/2024/flash3/",
+  "https://uxlfoundation.github.io/oneDNN/dev_guide_softmax.html (exact stable formula nu=max; dtypes f32/f64/bf16/f16/u8/s8; accumulation_mode strict vs relaxed)",
+  "https://github.com/uxlfoundation/oneDNN/releases/tag/v3.7 (fp16/bf16 softmax perf via relaxed accumulation)",
+  "https://github.com/ROCm/composable_kernel and https://rocm.docs.amd.com (CK + AOTriton 0.11b flash attention SDPA backend for MI300/CDNA3)",
+  "https://arxiv.org/pdf/2510.27583 (AMD MI300X performance analysis: fp16 BW util 78-88%, ~45-50% system-level peak; 1307 TFLOPS fp16, 5.3 TB/s)",
+  "https://newsletter.semianalysis.com/p/mi300x-vs-h100-vs-h200-benchmark-part-1-training",
+  "https://github.com/NVIDIA/cutlass (GEMM+Softmax epilogue fusion, Epilogue Visitor Trees, SM100 attention example 77)",
+  "https://www.intel.com/content/dam/www/public/us/en/ai/documents/SoftmaxOptimizationsIntelXeonCPUs.pdf (Xeon softmax AVX-512 vectorization)",
+  "https://www.phoronix.com/review/intel-xeon-amx (oneDNN AMX >5x AVX-512)",
+  "https://pytorch.org/blog/sota-normalization-performance-with-torch-compile/ (Inductor persistent vs looped reduction for softmax; persistent when R<~1024)",
+  "https://www.tomshardware.com/pc-components/gpus/nvidia-dgx-spark-review (GB10: 48 SM, 6144 CUDA cores, 128GB LPDDR5X, 256-bit, 273 GB/s, 1 PFLOP tensor)",
+  "https://www.chiplog.io/p/analysis-of-nvidia-dgx-sparks-gb10",
+  "https://github.com/pytorch/pytorch/issues/96602 and PyTorch forums (all -inf masked row -> NaN softmax edge case)",
+  "https://arxiv.org/pdf/2001.04438 (Two-Pass Softmax Algorithm, Dukhan & Ablavatski)",
+  "Local harness ground truth: /home/bud/ditto/KernelBud/autokernel/reference.py (softmax_ref = F.softmax(x, dim=-1)); /home/bud/ditto/KernelBud/autokernel/bench.py (softmax tolerances fp32 1e-5, fp16 1e-3, bf16 2e-3; gen_softmax_inputs = torch.randn(rows, cols)); /home/bud/ditto/KernelBud/autokernel/kernels/softmax.py (Triton ref) and kernels/cuda/softmax.py (warp-per-row CUDA ref)"
+ ]
+}
